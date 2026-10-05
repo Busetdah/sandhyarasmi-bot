@@ -2659,9 +2659,16 @@ async def post_init(application: Application):
 # ---------------------------------------------------------------------------
 
 def main():
+    tg_base_url = os.environ.get("TELEGRAM_API_BASE_URL", "").strip()
+    builder = Application.builder().token(BOT_TOKEN)
+    if tg_base_url:
+        builder = (
+            builder
+            .base_url(tg_base_url)
+            .base_file_url(f"{tg_base_url}/file")
+        )
     app = (
-        Application.builder()
-        .token(BOT_TOKEN)
+        builder
         .post_init(post_init)
         .get_updates_read_timeout(30.0)
         .read_timeout(60.0)
