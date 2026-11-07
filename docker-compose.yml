@@ -1,9 +1,12 @@
-﻿services:
+services:
   sandhyarasmi-bot:
     build: .
     container_name: sandhyarasmi-bot
     restart: unless-stopped
+    shm_size: 2gb
     env_file: .env
+    tmpfs:
+      - /app/temp:size=1536M,mode=1777
     volumes:
       - ./data:/data
       - ./bot.py:/app/bot.py

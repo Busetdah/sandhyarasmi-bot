@@ -3293,7 +3293,8 @@ def call_ai_api(payload: dict) -> str | None:
         try:
             p = dict(payload)
             p["model"] = ROUTER_MODEL
-            r = HTTP_SESSION.post(router_endpoint, headers=headers, json=p, timeout=30)
+            p["stream"] = False
+            r = HTTP_SESSION.post(router_endpoint, headers=headers, json=p, timeout=90)
             if r.status_code == 200:
                 data = r.json()
                 choices = data.get("choices", [])
@@ -3302,6 +3303,8 @@ def call_ai_api(payload: dict) -> str | None:
                     content = msg.get("content") or ""
                     if not content and msg.get("reasoning_content"):
                         content = msg.get("reasoning_content")
+                    if not content and msg.get("reasoning"):
+                        content = msg.get("reasoning")
                     if not content and "text" in choices[0]:
                         content = choices[0].get("text", "")
                     if content and str(content).strip():
@@ -3352,11 +3355,321 @@ def call_ai_api(payload: dict) -> str | None:
     return None
 
 
+
+
+def is_feature_enabled(feature: str, default: bool = True) -> bool:
+    try:
+        conn = sqlite3.connect(CACHE_DB_PATH, check_same_thread=False)
+        cur = conn.cursor()
+        cur.execute("SELECT enabled FROM feature_flags WHERE feature = ?", (feature,))
+        row = cur.fetchone()
+        conn.close()
+        if row is not None:
+            return bool(row[0])
+    except Exception:
+        pass
+    return default
+
+
+def set_feature_enabled(feature: str, enabled: bool):
+    try:
+        conn = sqlite3.connect(CACHE_DB_PATH, check_same_thread=False)
+        conn.execute("INSERT INTO feature_flags (feature, enabled) VALUES (?, ?) ON CONFLICT(feature) DO UPDATE SET enabled = ?", (feature, int(enabled), int(enabled)))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log.warning("Failed to set feature flag %s: %s", feature, e)
+
+
+def get_panel_keyboard() -> InlineKeyboardMarkup:
+    cek_on = is_feature_enabled("cek", True)
+    sidang_on = is_feature_enabled("sidang", True)
+    tanya_on = is_feature_enabled("tanya", False)
+    riset_on = is_feature_enabled("riset", False)
+    relay_on = is_feature_enabled("media_relay", True)
+
+    keyboard = [
+        [
+            InlineKeyboardButton(f"{'🟢' if cek_on else '🔴'} Bullshit Detector (/cek)", callback_data="toggle_cek"),
+            InlineKeyboardButton(f"{'🟢' if sidang_on else '🔴'} Sidang (/sidang)", callback_data="toggle_sidang"),
+        ],
+        [
+            InlineKeyboardButton(f"{'🟢' if tanya_on else '🔴'} Tanya AI (/tanya)", callback_data="toggle_tanya"),
+            InlineKeyboardButton(f"{'🟢' if riset_on else '🔴'} Riset AI (/riset)", callback_data="toggle_riset"),
+        ],
+        [
+            InlineKeyboardButton(f"{'🟢' if relay_on else '🔴'} Media Auto-Relay", callback_data="toggle_media_relay"),
+        ],
+        [
+            InlineKeyboardButton("🔄 Refresh Panel", callback_data="panel_refresh"),
+        ],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def get_panel_text() -> str:
+    cek_on = is_feature_enabled("cek", True)
+    sidang_on = is_feature_enabled("sidang", True)
+    tanya_on = is_feature_enabled("tanya", False)
+    riset_on = is_feature_enabled("riset", False)
+    relay_on = is_feature_enabled("media_relay", True)
+
+    return (
+        "🛠️ <b>Control Panel Sandhyarasmi</b> (Khusus Bos @thisistag)\n\n"
+        "<b>Status Fitur Saat Ini:</b>\n"
+        f"• <b>Bullshit Detector (/cek):</b> {'✅ AKTIF' if cek_on else '❌ NONAKTIF'}\n"
+        f"• <b>Sidang Tongkrongan (/sidang):</b> {'✅ AKTIF' if sidang_on else '❌ NONAKTIF'}\n"
+        f"• <b>Tanya AI (/tanya):</b> {'✅ AKTIF' if tanya_on else '❌ NONAKTIF (Hidden)'}\n"
+        f"• <b>Riset AI (/riset):</b> {'✅ AKTIF' if riset_on else '❌ NONAKTIF (Hidden)'}\n"
+        f"• <b>Media Auto-Relay:</b> {'✅ AKTIF' if relay_on else '❌ NONAKTIF'}\n\n"
+        "<i>Tekan tombol di bawah untuk menyalakan/mematikan fitur secara instan:</i>"
+    )
+
+
+async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return
+    if not is_owner(user):
+        await message.reply_text("⛔ Akses ditolak. Panel kontrol ini khusus Bos @thisistag.")
+        return
+
+    await message.reply_text(
+        get_panel_text(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_panel_keyboard()
+    )
+
+
+def format_tg_response(text: str) -> str:
+    """Safely converts Markdown headers, bold, and italic to Telegram HTML."""
+    if not text:
+        return ""
+    # Convert Markdown headers (###, ##, #) to <b>
+    text = re.sub(r'^(?:#{1,6})\s+(.+)$', r'<b>\1</b>', text, flags=re.MULTILINE)
+    # Convert **bold** to <b>bold</b>
+    text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
+    # Convert *italic* to <i>italic</i>
+    text = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'<i>\1</i>', text)
+    text = re.sub(r'(?<!_)_(?!_)(.+?)(?<!_)_(?!_)', r'<i>\1</i>', text)
+    return text
+
+
+async def cek_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bullshit Detector: analyzes claims, myths, or facts critically & humorously from message, args, or chat history."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    if not is_feature_enabled("cek", True):
+        await message.reply_text("⛔ Fitur Bullshit Detector sedang dinonaktifkan oleh Bos @thisistag.")
+        return
+
+    reply_target = message.reply_to_message
+    target_text = ""
+    target_author = ""
+    chat_history_lines = []
+
+    # Ambil riwayat obrolan grup jika dipanggil di dalam grup
+    if message.chat and message.chat.type in ("group", "supergroup"):
+        recent = get_recent_group_messages(message.chat.id, limit=25)
+        for r in recent:
+            t = (r.get("text") or "").strip()
+            if t and not t.startswith("/"):
+                chat_history_lines.append(f"{r.get('user_name', 'Member')}: {t}")
+
+    # Mode 1: Reply ke pesan tertentu
+    if reply_target:
+        target_text = (reply_target.text or reply_target.caption or "").strip()
+        if reply_target.from_user:
+            target_author = reply_target.from_user.first_name or f"@{reply_target.from_user.username}"
+
+    # Mode 2: Argumen teks manual (misal: /cek bumi itu donat)
+    elif context.args:
+        target_text = " ".join(context.args).strip()
+
+    # Mode 3: Tanpa reply & tanpa argumen -> SCAN OTOMATIS DARI RIWAYAT CHAT!
+    else:
+        if not chat_history_lines:
+            await message.reply_text(
+                "🔍 <b>Cara Pakai Bullshit Detector:</b>\n"
+                "• Ketik <code>/cek</code> di grup saat ada obrolan hangat untuk mendeteksi kebohongan/mitos terbaru!\n"
+                "• Atau reply pesan seseorang lalu ketik <code>/cek</code>\n"
+                "• Atau ketik: <code>/cek [pernyataan/klaim]</code>",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
+    status_text = (
+        "🔍 <i>Sedang memindai obrolan grup & mendeteksi kadar kebohongan...</i>"
+        if not target_text else
+        "🔍 <i>Sedang mendeteksi kadar kebohongan & akurasi fakta...</i>"
+    )
+    status_msg = await message.reply_text(status_text, parse_mode=ParseMode.HTML)
+
+    if not target_text:
+        # Pindai transkrip obrolan grup
+        sys_prompt = (
+            "Kamu adalah 'Bullshit Detector' paling kritis, teliti, berwawasan luas, dan sarkastik-kocak di grup tongkrongan Telegram Indonesia.\n"
+            "Tugasmu: Analisis transkrip obrolan grup berikut, cari 1 klaim, mitos, opini ngawur, gosip, atau kebohongan paling mencurigakan/kocak yang diomongin salah satu member, lalu bedah faktanya secara tajam dan lucu.\n"
+            "Jika obrolan cuma basa-basi santai atau tidak ada klaim serius, pilih omongan paling absurd atau random untuk diroasting kadar bullshit-nya secara kocak!\n\n"
+            "Format output:\n"
+            "🔍 **BULLSHIT DETECTOR**\n\n"
+            "🎯 **Target:** \"[Kutipan omongan member yang dibedah]\" — oleh **[Nama Member]**\n"
+            "📊 **Akurasi:** [persentase]% ([kategori: misal 100% Fakta Legit / 75% Agak Bener Tapi Lebay / 50% Setengah Mitos / 15% Ngibul Halusinasi / 0% Sesat Parah])\n\n"
+            "💡 **Analisis:**\n"
+            "[Uraikan dalam 2-3 kalimat kenapa omongan ini bener, salah, mitos, atau ngaco secara logika dan fakta objektif]\n\n"
+            "📌 **Fakta Sebenarnya:**\n"
+            "[Rangkuman 1-2 kalimat fakta valid yang sebenarnya]\n\n"
+            "🎯 **Verdict:**\n"
+            "[1 kalimat roasting kocak yang ngena buat yang ngomong]\n\n"
+            "Gunakan Bahasa Indonesia santai khas tongkrongan, to the point, jangan kaku!"
+        )
+        transcript = "\n".join(chat_history_lines[-20:])
+        user_prompt = (
+            f"Berikut potongan transkrip obrolan terbaru di grup Telegram:\n---\n{transcript}\n---\n"
+            "Pindai obrolan di atas dan bedah omongan/klaim yang paling mencurigakan atau absurd!"
+        )
+    else:
+        # Analisis klaim spesifik / reply pesan
+        sys_prompt = (
+            "Kamu adalah 'Bullshit Detector' paling kritis, teliti, berwawasan luas, dan sarkastik-kocak di grup tongkrongan Telegram Indonesia.\n"
+            "Tugasmu: Bedah klaim, mitos, teori, atau perkataan user dengan fakta ilmiah, teknis, atau logika yang tajam.\n\n"
+            "Format output:\n"
+            "🔍 **BULLSHIT DETECTOR**\n\n"
+            "🎯 **Target:** \"" + target_text + "\"" + (f" — oleh **{target_author}**\n" if target_author else "\n") +
+            "📊 **Akurasi:** [persentase]% ([kategori: misal 100% Fakta Legit / 75% Agak Bener Tapi Lebay / 50% Setengah Mitos / 15% Ngibul Halusinasi / 0% Sesat Parah])\n\n"
+            "💡 **Analisis:**\n"
+            "[Uraikan dalam 2-3 kalimat kenapa klaim ini bener, salah, atau ngawur secara logika dan fakta teknis/kehidupan]\n\n"
+            "📌 **Fakta Sebenarnya:**\n"
+            "[Rangkuman 1-2 kalimat fakta objektif yang bener]\n\n"
+            "🎯 **Verdict:**\n"
+            "[1 kalimat roasting kocak yang ngena buat yang ngomong]\n\n"
+            "Gunakan Bahasa Indonesia santai khas tongkrongan, to the point, jangan kaku!"
+        )
+        user_prompt = f"Klaim yang harus dicek: \"{target_text}\""
+        if target_author:
+            user_prompt = f"Pernyataan dari {target_author}: \"{target_text}\""
+        if chat_history_lines:
+            recent_context = "\n".join(chat_history_lines[-8:])
+            user_prompt += f"\n\n(Konteks obrolan grup sebelum ini):\n{recent_context}"
+
+    payload = {
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
+        "temperature": 0.7,
+        "max_tokens": 1500,
+        "stream": False,
+    }
+
+    resp = await asyncio.to_thread(call_ai_api, payload)
+    if not resp:
+        await status_msg.edit_text("⚠️ Gagal menghubungi server AI. Pastikan server AI aktif.")
+        return
+
+    resp_clean = format_tg_response(resp)
+    try:
+        await status_msg.edit_text(resp_clean, parse_mode=ParseMode.HTML)
+    except Exception:
+        await status_msg.edit_text(resp)
+
+
+async def sidang_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Pengadilan Mahkamah Tongkrongan Agung (Ace Attorney style)."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    if not is_feature_enabled("sidang", True):
+        await message.reply_text("⛔ Fitur Sidang Tongkrongan sedang dinonaktifkan oleh Bos @thisistag.")
+        return
+
+    chat_history_lines = []
+    if message.chat and message.chat.type in ("group", "supergroup"):
+        recent = get_recent_group_messages(message.chat.id, limit=25)
+        for r in recent:
+            t = (r.get("text") or "").strip()
+            if t and not t.startswith("/"):
+                chat_history_lines.append(f"{r.get('user_name', 'Member')}: {t}")
+
+    perkara_text = ""
+    reply_target = message.reply_to_message
+    if reply_target and reply_target.from_user:
+        defendant = reply_target.from_user.first_name or f"@{reply_target.from_user.username}"
+        evidence = reply_target.text or reply_target.caption or "Bukti visual / chat tanpa teks"
+        perkara_text = f"Terdakwa: {defendant}\nBarang Bukti/Chat: \"{evidence}\""
+        if context.args:
+            perkara_text += f"\nTuduhan/Kasus: {' '.join(context.args)}"
+    elif context.args:
+        perkara_text = " ".join(context.args)
+    elif chat_history_lines:
+        transcript = "\n".join(chat_history_lines[-20:])
+        perkara_text = (
+            f"Berikut adalah transkrip obrolan grup terbaru:\n{transcript}\n\n"
+            "Majelis Hakim: Temukan perselisihan, perdebatan, atau kelakuan paling konyol antar member grup dari obrolan di atas, dan adili pihak yang bersalah!"
+        )
+
+    if not perkara_text:
+        await message.reply_text(
+            "⚖️ <b>Cara Memulai Sidang:</b>\n"
+            "• Ketik <code>/sidang</code> di grup untuk mengadili debat/keributan terbaru!\n"
+            "• Reply chat tersangka: <code>/sidang [alasan tuduhan]</code>\n"
+            "• Atau ketik: <code>/sidang @UserA vs @UserB [kasus perkara]</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    status_msg = await message.reply_text("⚖️ <i>Majelis Hakim Mahkamah Tongkrongan sedang memeriksa berkas perkara...</i>", parse_mode=ParseMode.HTML)
+
+    sys_prompt = (
+        "Kamu adalah Hakim Ketua Mahkamah Tongkrongan Agung (bergaya dramatis ala Ace Attorney / Pengadilan Komedi Indonesia).\n"
+        "Tugasmu: Mengadili pertengkaran, debat, perbuatan menyebalkan, atau tuduhan antar member grup dengan adil, berwibawa, dramatis, dan sangat kocak.\n\n"
+        "Format output:\n"
+        "⚖️ **MAHKAMAH TONGKRONGAN AGUNG**\n"
+        "*Perkara No. 99/PIDANA-TONGKRONGAN/2026*\n\n"
+        "👤 **Para Pihak / Terdakwa:** [Nama pihak]\n"
+        "📜 **Tuntutan:** [Ringkasan tuduhan]\n\n"
+        "🔍 **Pertimbangan Majelis Hakim:**\n"
+        "[Ulas argumen kedua belah pihak dengan gaya hukum formal-tongkrongan, tunjukkan kecacatan logika atau alibi palsunya secara kocak]\n\n"
+        "🔨 **AMAR PUTUSAN:**\n"
+        "Menyatakan Terdakwa [TERBUKTI BERSALAH SECARA SAH DAN MEYAKINKAN / BEBAS DARI SEGALA TUNTUTAN]\n\n"
+        "⚖️ **VONIS & HUKUMAN:**\n"
+        "[Berikan hukuman tongkrongan yang adil tapi memalukan/kocak, misal: wajib traktir es teh/kopi, push rank solo 3 match, atau dilarang flexing selama 24 jam]\n\n"
+        "Ketok Palu: *Tok tok tok!* 🔨"
+    )
+
+    payload = {
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": f"Laporan perkara tongkrongan:\n{perkara_text}"}
+        ],
+        "temperature": 0.75,
+        "max_tokens": 1500,
+        "stream": False,
+    }
+
+    resp = await asyncio.to_thread(call_ai_api, payload)
+    if not resp:
+        await status_msg.edit_text("⚠️ Majelis Hakim gagal bersidang (gangguan server AI). Silakan coba lagi.")
+        return
+
+    resp_clean = format_tg_response(resp)
+    try:
+        await status_msg.edit_text(resp_clean, parse_mode=ParseMode.HTML)
+    except Exception:
+        await status_msg.edit_text(resp)
+
 async def tanya_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Instant AI response for coding, math, translation, or general questions."""
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
+        return
+    if not is_feature_enabled("tanya", False):
+        await message.reply_text("⛔ Fitur Tanya AI sedang dinonaktifkan oleh Bos @thisistag.")
         return
 
     # Normal Mode: allow in PM or whitelisted groups
@@ -3439,6 +3752,9 @@ async def riset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
+        return
+    if not is_feature_enabled("riset", False):
+        await message.reply_text("⛔ Fitur Riset AI sedang dinonaktifkan oleh Bos @thisistag.")
         return
 
     # Normal Mode: allow in PM or whitelisted groups
@@ -3668,8 +3984,46 @@ async def rekap_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data
+    if data.startswith("toggle_") or data == "panel_refresh":
+        if not is_owner(query.from_user):
+            await query.answer("⛔ Akses ditolak! Hanya untuk Bos @thisistag.", show_alert=True)
+            return
+
+        if data == "toggle_cek":
+            curr = is_feature_enabled("cek", True)
+            set_feature_enabled("cek", not curr)
+            await query.answer(f"Bullshit Detector set to {'ON' if not curr else 'OFF'}")
+        elif data == "toggle_sidang":
+            curr = is_feature_enabled("sidang", True)
+            set_feature_enabled("sidang", not curr)
+            await query.answer(f"Sidang set to {'ON' if not curr else 'OFF'}")
+        elif data == "toggle_tanya":
+            curr = is_feature_enabled("tanya", False)
+            set_feature_enabled("tanya", not curr)
+            await query.answer(f"Tanya AI set to {'ON' if not curr else 'OFF'}")
+        elif data == "toggle_riset":
+            curr = is_feature_enabled("riset", False)
+            set_feature_enabled("riset", not curr)
+            await query.answer(f"Riset AI set to {'ON' if not curr else 'OFF'}")
+        elif data == "toggle_media_relay":
+            curr = is_feature_enabled("media_relay", True)
+            set_feature_enabled("media_relay", not curr)
+            await query.answer(f"Media Relay set to {'ON' if not curr else 'OFF'}")
+        elif data == "panel_refresh":
+            await query.answer("Status diperbarui!")
+
+        try:
+            await query.edit_message_text(
+                get_panel_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=get_panel_keyboard()
+            )
+        except Exception:
+            pass
+        return
+
+    await query.answer()
     user = query.from_user
 
     if data == "btn_main_menu":
@@ -5038,8 +5392,8 @@ async def post_init(application: Application):
     """Set bot commands list on Telegram."""
     commands = [
         BotCommand("start", "Mulai & Tampilkan Menu Utama"),
-        BotCommand("tanya", "Tanya Cepat / Coding AI"),
-        BotCommand("riset", "Riset Internet 4 Sumber AI"),
+        BotCommand("cek", "🔍 Bullshit Detector / Cek Fakta"),
+        BotCommand("sidang", "⚖️ Mahkamah Tongkrongan"),
         BotCommand("cookies", "Status Cookies"),
         BotCommand("clearcookies", "Hapus Cookies Milik Anda"),
         BotCommand("ping", "Cek Status Bot"),
@@ -5087,6 +5441,9 @@ def main():
     app.add_handler(CommandHandler("disallowgroup", disallow_command))
     app.add_handler(CommandHandler("groups", groups_command))
     app.add_handler(CommandHandler("listgroups", groups_command))
+    app.add_handler(CommandHandler("panel", panel_command))
+    app.add_handler(CommandHandler("cek", cek_command))
+    app.add_handler(CommandHandler("sidang", sidang_command))
     app.add_handler(CommandHandler("tanya", tanya_command))
     app.add_handler(CommandHandler("riset", riset_command))
     app.add_handler(CommandHandler("rekap", rekap_command))
