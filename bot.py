@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -4524,7 +4525,11 @@ async def post_init(application: Application):
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log network/polling errors without letting unhandled exceptions crash updates."""
-    log.warning("Telegram network/update warning: %s", context.error)
+    err_str = str(context.error)
+    if "Conflict" in err_str:
+        log.error("CRITICAL CONFLICT: Instance bot lain sedang berjalan dengan token yang sama! Matikan instance lain atau revoke token di @BotFather: %s", err_str)
+    else:
+        log.warning("Telegram network/update warning: %s", context.error)
 
 
 def main():
@@ -4536,14 +4541,27 @@ def main():
             .base_url(tg_base_url)
             .base_file_url(f"{tg_base_url}/file")
         )
+
+    # Active TCP Keep-Alive options to prevent silent NAT/firewall drops from stalling polling
+    tg_socket_options = (
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
+    )
+
     app = (
         builder
         .post_init(post_init)
-        .get_updates_read_timeout(30.0)
-        .read_timeout(180.0)
-        .write_timeout(180.0)
-        .connect_timeout(60.0)
-        .pool_timeout(180.0)
+        .get_updates_socket_options(tg_socket_options)
+        .socket_options(tg_socket_options)
+        .get_updates_connect_timeout(10.0)
+        .get_updates_read_timeout(15.0)
+        .get_updates_pool_timeout(10.0)
+        .connect_timeout(15.0)
+        .read_timeout(60.0)
+        .write_timeout(60.0)
+        .pool_timeout(30.0)
         .build()
     )
     app.add_error_handler(global_error_handler)
