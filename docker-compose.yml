@@ -10,3 +10,4 @@ services:
     volumes:
       - ./data:/data
       - ./bot.py:/app/bot.py
+      - /etc/gai.conf:/etc/gai.conf:ro
