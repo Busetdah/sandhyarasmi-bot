@@ -4527,7 +4527,8 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     """Log network/polling errors without letting unhandled exceptions crash updates."""
     err_str = str(context.error)
     if "Conflict" in err_str:
-        log.error("CRITICAL CONFLICT: Instance bot lain sedang berjalan dengan token yang sama! Matikan instance lain atau revoke token di @BotFather: %s", err_str)
+        log.error("CRITICAL CONFLICT: Terdeteksi konflik koneksi (reconnect collision / instance lain): %s. Memberi jeda 5 detik agar socket Telegram bersih...", err_str)
+        await asyncio.sleep(5.0)
     else:
         log.warning("Telegram network/update warning: %s", context.error)
 
@@ -4582,8 +4583,8 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback_query, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
-    log.info("Bot starting (long polling)...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    log.info("Bot starting (long polling with 1.0s interval)...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, poll_interval=1.0)
 
 
 if __name__ == "__main__":
