@@ -4501,6 +4501,24 @@ async def periodic_maintenance_task():
             log.warning("Periodic maintenance background task error: %s", e)
 
 
+async def wifi_keepalive_heartbeat() -> None:
+    """Background task sending lightweight UDP discard packets to the router and public DNS
+    every 2.0s to prevent AIC8800 USB Wi-Fi dongle from entering power-save sleep (ps_on)
+    and stalling polling.
+    """
+    log.info("Starting Wi-Fi keepalive heartbeat task...")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    targets = [("192.168.1.1", 9), ("1.1.1.1", 9)]
+    while True:
+        try:
+            for target in targets:
+                sock.sendto(b"\x00", target)
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
+
+
 async def post_init(application: Application):
     """Set bot commands list on Telegram."""
     commands = [
@@ -4517,6 +4535,9 @@ async def post_init(application: Application):
 
     # Launch daily background maintenance task (auto-purge 60 days + orphan temp cleanup)
     asyncio.create_task(periodic_maintenance_task())
+
+    # Launch Wi-Fi keepalive heartbeat to prevent AIC8800 USB Wi-Fi sleep (ps_on) stalls
+    asyncio.create_task(wifi_keepalive_heartbeat())
 
 
 # ---------------------------------------------------------------------------
@@ -4543,12 +4564,15 @@ def main():
             .base_file_url(f"{tg_base_url}/file")
         )
 
-    # Active TCP Keep-Alive options to prevent silent NAT/firewall drops from stalling polling
+    # Active TCP Keep-Alive, TCP_MAXSEG (MSS 1200), and TCP_USER_TIMEOUT options to prevent
+    # silent PMTU drops and Wi-Fi/firewall stalls from freezing Telegram polling.
     tg_socket_options = (
         (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-        (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15),
-        (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3),
         (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
+        (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1200),
+        (socket.IPPROTO_TCP, 18, 10000),  # TCP_USER_TIMEOUT (10 seconds)
     )
 
     app = (
@@ -4557,9 +4581,9 @@ def main():
         .get_updates_socket_options(tg_socket_options)
         .socket_options(tg_socket_options)
         .get_updates_connect_timeout(10.0)
-        .get_updates_read_timeout(15.0)
+        .get_updates_read_timeout(5.0)
         .get_updates_pool_timeout(10.0)
-        .connect_timeout(15.0)
+        .connect_timeout(10.0)
         .read_timeout(60.0)
         .write_timeout(60.0)
         .pool_timeout(30.0)
@@ -4583,8 +4607,8 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback_query, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
-    log.info("Bot starting (long polling with 1.0s interval)...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, poll_interval=1.0)
+    log.info("Bot starting (long polling with 1.0s interval & MSS 1200)...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, poll_interval=1.0, timeout=10)
 
 
 if __name__ == "__main__":
