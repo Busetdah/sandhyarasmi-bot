@@ -997,40 +997,56 @@ def extract_tiktok(url: str) -> dict | None:
             }
         return None
 
-    def _query_tikwm(ep: str, cand_url: str) -> dict | None:
-        # 1. Try POST with hd=1 first
-        try:
-            log.info("Querying TikTok via TikWM (%s) for %s", ep, cand_url)
-            resp = HTTP_SESSION.post(ep, data={"url": cand_url, "hd": "1"}, timeout=6)
-            if resp.status_code == 200:
-                res_json = resp.json()
-                if res_json.get("code") == 0:
-                    return _parse_tikwm_data(res_json.get("data", {}), ep)
-                else:
-                    log.warning("TikWM (%s) returned code %s (msg: %s) for %s", ep, res_json.get("code"), res_json.get("msg"), cand_url)
-            elif resp.status_code == 429:
-                log.warning("TikWM (%s) HTTP 429 Too Many Requests for %s", ep, cand_url)
-        except Exception as e:
-            log.debug("TikWM POST (%s) error for %s: %s", ep, cand_url, e)
-
-        # 2. Try GET fallback if POST returned error
-        try:
-            resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_url)}&hd=1", timeout=6)
-            if resp.status_code == 200:
-                res_json = resp.json()
-                if res_json.get("code") == 0:
-                    return _parse_tikwm_data(res_json.get("data", {}), ep)
-        except Exception as e_get:
-            log.debug("TikWM GET (%s) fallback error for %s: %s", ep, cand_url, e_get)
-
-        return None
-
-    # Query candidate URLs sequentially (best URL first) to avoid triggering TikWM IP rate limits with concurrent floods
+    tikwm_down = False
     for cand_u in urls_to_try:
+        if tikwm_down:
+            break
         for ep in endpoints:
-            res = _query_tikwm(ep, cand_u)
-            if res:
-                return res
+            # 1. Try POST with hd=1 first
+            try:
+                log.info("Querying TikTok via TikWM (%s) for %s", ep, cand_u)
+                resp = HTTP_SESSION.post(ep, data={"url": cand_u, "hd": "1"}, timeout=4)
+                if resp.status_code == 200:
+                    res_json = resp.json()
+                    if res_json.get("code") == 0:
+                        res = _parse_tikwm_data(res_json.get("data", {}), ep)
+                        if res:
+                            return res
+                    else:
+                        log.warning("TikWM (%s) returned code %s (msg: %s) for %s", ep, res_json.get("code"), res_json.get("msg"), cand_u)
+                elif resp.status_code == 429:
+                    log.warning("TikWM (%s) HTTP 429 Too Many Requests for %s", ep, cand_u)
+                    tikwm_down = True
+                    break
+                elif resp.status_code in (403, 503):
+                    log.warning("TikWM (%s) HTTP %s (Cloudflare/blocked), skipping TikWM...", ep, resp.status_code)
+                    tikwm_down = True
+                    break
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e_net:
+                log.warning("TikWM (%s) network timeout/error (%s), skipping TikWM...", ep, e_net)
+                tikwm_down = True
+                break
+            except Exception as e:
+                log.debug("TikWM POST (%s) error for %s: %s", ep, cand_u, e)
+
+            # 2. Try GET fallback if POST returned error and TikWM is not down
+            if not tikwm_down:
+                try:
+                    resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_u)}&hd=1", timeout=4)
+                    if resp.status_code == 200:
+                        res_json = resp.json()
+                        if res_json.get("code") == 0:
+                            res = _parse_tikwm_data(res_json.get("data", {}), ep)
+                            if res:
+                                return res
+                    elif resp.status_code in (403, 429, 503):
+                        tikwm_down = True
+                        break
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                    tikwm_down = True
+                    break
+                except Exception as e_get:
+                    log.debug("TikWM GET (%s) fallback error for %s: %s", ep, cand_u, e_get)
 
     # Fallback: yt-dlp
     target_dl_url = resolved_url or url
