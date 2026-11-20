@@ -83,6 +83,20 @@ logging.basicConfig(
 )
 log = logging.getLogger("tg-relay-bot")
 
+# Elevate polling timeout and retry logs from Updater to WARNING so network stalls are visible
+class UpdaterRetryLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "Failed run number" in msg or "Timed out" in msg:
+            record.levelno = logging.WARNING
+            record.levelname = "WARNING"
+            return True
+        return record.levelno >= logging.INFO
+
+_updater_logger = logging.getLogger("telegram.ext.Updater")
+_updater_logger.setLevel(logging.DEBUG)
+_updater_logger.addFilter(UpdaterRetryLogFilter())
+
 URL_REGEX = re.compile(r"https?://[^\s<>\"]+")
 
 SUPPORTED_HOST_HINTS = (
@@ -99,6 +113,7 @@ SUPPORTED_HOST_HINTS = (
 MAX_CONCURRENT_EXTRACTS = int(os.environ.get("MAX_CONCURRENT_EXTRACTS", 5))
 PROCESS_LOCK = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTS)
 BACKGROUND_TASKS: set[asyncio.Task] = set()
+TIKWM_DOWN_UNTIL: float = 0.0
 USER_LAST_SEEN: dict[int, float] = {}
 USER_AI_LAST_SEEN: dict[int, float] = {}
 
@@ -998,56 +1013,68 @@ def extract_tiktok(url: str) -> dict | None:
             }
         return None
 
-    tikwm_down = False
-    for cand_u in urls_to_try:
-        if tikwm_down:
-            break
-        for ep in endpoints:
-            # 1. Try POST with hd=1 first
-            try:
-                log.info("Querying TikTok via TikWM (%s) for %s", ep, cand_u)
-                resp = HTTP_SESSION.post(ep, data={"url": cand_u, "hd": "1"}, timeout=4)
-                if resp.status_code == 200:
-                    res_json = resp.json()
-                    if res_json.get("code") == 0:
-                        res = _parse_tikwm_data(res_json.get("data", {}), ep)
-                        if res:
-                            return res
-                    else:
-                        log.warning("TikWM (%s) returned code %s (msg: %s) for %s", ep, res_json.get("code"), res_json.get("msg"), cand_u)
-                elif resp.status_code == 429:
-                    log.warning("TikWM (%s) HTTP 429 Too Many Requests for %s", ep, cand_u)
-                    tikwm_down = True
-                    break
-                elif resp.status_code in (403, 503):
-                    log.warning("TikWM (%s) HTTP %s (Cloudflare/blocked), skipping TikWM...", ep, resp.status_code)
-                    tikwm_down = True
-                    break
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e_net:
-                log.warning("TikWM (%s) network timeout/error (%s), skipping TikWM...", ep, e_net)
-                tikwm_down = True
+    global TIKWM_DOWN_UNTIL
+    now = time.time()
+    tikwm_down = now < TIKWM_DOWN_UNTIL
+    if tikwm_down:
+        log.info("TikWM in cooldown (%.1fs remaining due to Cloudflare block), bypassing directly to yt-dlp.", TIKWM_DOWN_UNTIL - now)
+    else:
+        for cand_u in urls_to_try:
+            if tikwm_down:
                 break
-            except Exception as e:
-                log.debug("TikWM POST (%s) error for %s: %s", ep, cand_u, e)
-
-            # 2. Try GET fallback if POST returned error and TikWM is not down
-            if not tikwm_down:
+            for ep in endpoints:
+                # 1. Try POST with hd=1 first
                 try:
-                    resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_u)}&hd=1", timeout=4)
+                    log.info("Querying TikTok via TikWM (%s) for %s", ep, cand_u)
+                    resp = HTTP_SESSION.post(ep, data={"url": cand_u, "hd": "1"}, timeout=4)
                     if resp.status_code == 200:
                         res_json = resp.json()
                         if res_json.get("code") == 0:
                             res = _parse_tikwm_data(res_json.get("data", {}), ep)
                             if res:
+                                TIKWM_DOWN_UNTIL = 0.0
                                 return res
-                    elif resp.status_code in (403, 429, 503):
+                        else:
+                            log.warning("TikWM (%s) returned code %s (msg: %s) for %s", ep, res_json.get("code"), res_json.get("msg"), cand_u)
+                    elif resp.status_code == 429:
+                        log.warning("TikWM (%s) HTTP 429 Too Many Requests, entering 5m cooldown...", ep)
                         tikwm_down = True
+                        TIKWM_DOWN_UNTIL = time.time() + 300
                         break
-                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                    elif resp.status_code in (403, 503):
+                        log.warning("TikWM (%s) HTTP %s (Cloudflare/blocked), entering 5m cooldown...", ep, resp.status_code)
+                        tikwm_down = True
+                        TIKWM_DOWN_UNTIL = time.time() + 300
+                        break
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e_net:
+                    log.warning("TikWM (%s) network timeout/error (%s), entering 5m cooldown...", ep, e_net)
                     tikwm_down = True
+                    TIKWM_DOWN_UNTIL = time.time() + 300
                     break
-                except Exception as e_get:
-                    log.debug("TikWM GET (%s) fallback error for %s: %s", ep, cand_u, e_get)
+                except Exception as e:
+                    log.debug("TikWM POST (%s) error for %s: %s", ep, cand_u, e)
+
+                # 2. Try GET fallback if POST returned error and TikWM is not down
+                if not tikwm_down:
+                    try:
+                        resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_u)}&hd=1", timeout=4)
+                        if resp.status_code == 200:
+                            res_json = resp.json()
+                            if res_json.get("code") == 0:
+                                res = _parse_tikwm_data(res_json.get("data", {}), ep)
+                                if res:
+                                    TIKWM_DOWN_UNTIL = 0.0
+                                    return res
+                        elif resp.status_code in (403, 429, 503):
+                            tikwm_down = True
+                            TIKWM_DOWN_UNTIL = time.time() + 300
+                            break
+                    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                        tikwm_down = True
+                        TIKWM_DOWN_UNTIL = time.time() + 300
+                        break
+                    except Exception as e_get:
+                        log.debug("TikWM GET (%s) fallback error for %s: %s", ep, cand_u, e_get)
 
     # Fallback: yt-dlp
     target_dl_url = resolved_url or url
@@ -4508,14 +4535,15 @@ async def periodic_maintenance_task():
     """Daily background maintenance: purge cache older than 60 days and clean orphan temp files."""
     while True:
         try:
-            await asyncio.sleep(24 * 3600)  # Wait 24 hours between runs
             deleted_cache = await asyncio.to_thread(purge_old_cache, CACHE_RETENTION_DAYS)
             cleaned_files = await asyncio.to_thread(clean_orphan_temp_files)
             log.info("Daily maintenance completed (purged %d cache rows, cleaned %d temp files)", deleted_cache, cleaned_files)
+            await asyncio.sleep(24 * 3600)  # Wait 24 hours between runs
         except asyncio.CancelledError:
             break
         except Exception as e:
             log.warning("Periodic maintenance background task error: %s", e)
+            await asyncio.sleep(3600)
 
 
 async def wifi_keepalive_heartbeat() -> None:
