@@ -98,6 +98,7 @@ SUPPORTED_HOST_HINTS = (
 
 MAX_CONCURRENT_EXTRACTS = int(os.environ.get("MAX_CONCURRENT_EXTRACTS", 5))
 PROCESS_LOCK = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTS)
+BACKGROUND_TASKS: set[asyncio.Task] = set()
 USER_LAST_SEEN: dict[int, float] = {}
 USER_AI_LAST_SEEN: dict[int, float] = {}
 
@@ -4549,11 +4550,15 @@ async def post_init(application: Application):
     except Exception as e:
         log.warning("Failed to set bot commands: %s", e)
 
-    # Launch daily background maintenance task (auto-purge 60 days + orphan temp cleanup)
-    asyncio.create_task(periodic_maintenance_task())
+    # Launch background tasks with strong references to prevent Python 3.11 GC reaping
+    global BACKGROUND_TASKS
+    task_maint = asyncio.create_task(periodic_maintenance_task(), name="periodic_maintenance")
+    BACKGROUND_TASKS.add(task_maint)
+    task_maint.add_done_callback(BACKGROUND_TASKS.discard)
 
-    # Launch Wi-Fi keepalive heartbeat to prevent AIC8800 USB Wi-Fi sleep (ps_on) stalls
-    asyncio.create_task(wifi_keepalive_heartbeat())
+    task_wifi = asyncio.create_task(wifi_keepalive_heartbeat(), name="wifi_keepalive")
+    BACKGROUND_TASKS.add(task_wifi)
+    task_wifi.add_done_callback(BACKGROUND_TASKS.discard)
 
 
 # ---------------------------------------------------------------------------
@@ -4582,13 +4587,14 @@ def main():
 
     # Active TCP Keep-Alive, TCP_MAXSEG (MSS 1200), and TCP_USER_TIMEOUT options to prevent
     # silent PMTU drops and Wi-Fi/firewall stalls from freezing Telegram polling.
+    # TCP_USER_TIMEOUT is set to 30s so it does not collide with Telegram's 10s long-poll hold.
     tg_socket_options = (
         (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-        (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10),
-        (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5),
         (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
         (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1200),
-        (socket.IPPROTO_TCP, 18, 10000),  # TCP_USER_TIMEOUT (10 seconds)
+        (socket.IPPROTO_TCP, 18, 30000),  # TCP_USER_TIMEOUT (30 seconds)
     )
 
     app = (
@@ -4597,8 +4603,8 @@ def main():
         .get_updates_socket_options(tg_socket_options)
         .socket_options(tg_socket_options)
         .get_updates_connect_timeout(10.0)
-        .get_updates_read_timeout(5.0)
-        .get_updates_pool_timeout(10.0)
+        .get_updates_read_timeout(20.0)
+        .get_updates_pool_timeout(15.0)
         .connect_timeout(10.0)
         .read_timeout(60.0)
         .write_timeout(60.0)
