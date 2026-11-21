@@ -1184,6 +1184,7 @@ def extract_reddit(url: str) -> dict | None:
 def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
     is_ig = "instagram.com" in url.lower()
     is_fb = "facebook.com" in url.lower() or "fb.watch" in url.lower()
+    is_tt = "tiktok.com" in url.lower() or "douyin.com" in url.lower()
     is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
     clean_target = url
 
@@ -1200,12 +1201,12 @@ def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
     cmd = ["yt-dlp", "-j", "--no-playlist", "--no-warnings"]
     if is_yt:
         cmd.extend(["--extractor-args", "youtube:player_client=default,ios"])
-    # Supply cookies if URL is Instagram or Facebook (where user cookies belong)
-    if use_cookies and has_active_cookies() and (is_ig or is_fb):
+    # Supply cookies if URL is Instagram, Facebook, or TikTok (where user cookies belong)
+    if use_cookies and has_active_cookies() and (is_ig or is_fb or is_tt):
         cmd.extend(["--cookies", COOKIES_FILE_PATH])
     cmd.append(clean_target)
 
-    log.info("Running yt-dlp (cookies=%s, is_yt=%s) for %s", bool(use_cookies and has_active_cookies() and (is_ig or is_fb)), is_yt, clean_target)
+    log.info("Running yt-dlp (cookies=%s, is_yt=%s) for %s", bool(use_cookies and has_active_cookies() and (is_ig or is_fb or is_tt)), is_yt, clean_target)
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=EXTRACT_TIMEOUT
@@ -1215,7 +1216,26 @@ def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
         return None
 
     if result.returncode != 0:
-        log.info("yt-dlp could not extract %s: %s", url, result.stderr.strip()[-300:])
+        err_out = result.stderr.strip() if result.stderr else ""
+        log.info("yt-dlp could not extract %s: %s", url, err_out[-300:])
+        if "This post may not be comfortable for some audiences" in err_out or "Log in for access" in err_out:
+            return {
+                "_kind": "error",
+                "error_message": (
+                    "⚠️ <b>Konten Dibatasi Usia (18+ / Sensitive Content)</b>\n\n"
+                    "Video TikTok ini dikunci oleh TikTok karena mengandung konten sensitif/dibatasi usia dan memerlukan login akun untuk melihatnya.\n\n"
+                    f"🔗 Link: {url}"
+                ),
+            }
+        if "Sign in to confirm your age" in err_out:
+            return {
+                "_kind": "error",
+                "error_message": (
+                    "⚠️ <b>Konten Dibatasi Usia (Age-restricted)</b>\n\n"
+                    "Video YouTube ini dibatasi usia dan memerlukan login akun untuk melihatnya.\n\n"
+                    f"🔗 Link: {url}"
+                ),
+            }
         return None
 
     try:
@@ -2652,7 +2672,7 @@ def extract_info(url: str) -> dict | None:
 
     info = ytdlp_extract(url)
     if info is not None:
-        if info.get("_kind") != "album":
+        if info.get("_kind") not in ("album", "error", "text"):
             info["_kind"] = "photo" if info.get("ext") in ("jpg", "jpeg", "png", "webp") else "video"
         return info
 
@@ -4019,6 +4039,14 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                     await status_msg.edit_text(err_text)
                 else:
                     await message.reply_text(err_text)
+            return
+
+        if info.get("_kind") == "error":
+            err_msg = info.get("error_message") or f"⚠️ Tidak dapat memproses link: {url}"
+            if status_msg:
+                await status_msg.edit_text(err_msg, parse_mode=ParseMode.HTML)
+            else:
+                await message.reply_text(err_msg, parse_mode=ParseMode.HTML)
             return
 
         # 1. Handle Text-Only Post / Discussion
