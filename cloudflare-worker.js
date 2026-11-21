@@ -58,8 +58,46 @@ const ALLOWED_HOST_SUFFIXES = [
   "redgifs.com",
   "on.aws",
   "amazonaws.com",
+  "cloudfront.net",
+  "fastly.net",
   "tg-relay.sandhyarasmi.workers.dev",
 ];
+
+function isHostAllowed(hostname) {
+  if (!hostname) return false;
+  const h = hostname.toLowerCase();
+  // Quick allow for all known media networks and CDNs
+  if (
+    h.includes("tiktok") ||
+    h.includes("byteoversea") ||
+    h.includes("ibytedtos") ||
+    h.includes("ibyteimg") ||
+    h.includes("tikwm") ||
+    h.includes("muscdn") ||
+    h.includes("musical.ly") ||
+    h.includes("instagram") ||
+    h.includes("cdninstagram") ||
+    h.includes("fbcdn") ||
+    h.includes("fbsbx") ||
+    h.includes("facebook") ||
+    h.includes("threads") ||
+    h.includes("twimg") ||
+    h.includes("twitter") ||
+    h.includes("x.com") ||
+    h.includes("redd.it") ||
+    h.includes("reddit") ||
+    h.includes("googlevideo") ||
+    h.includes("ytimg") ||
+    h.includes("youtube") ||
+    h.includes("youtu.be") ||
+    h.includes("pinterest") ||
+    h.includes("pinimg") ||
+    h.includes("redgifs")
+  ) {
+    return true;
+  }
+  return ALLOWED_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith("." + suffix));
+}
 
 const ROUTES = {
   "/v.mp4": { contentType: "video/mp4", filename: "file.mp4" },
@@ -134,10 +172,7 @@ export default {
         return new Response(JSON.stringify({ ok: false, description: "Invalid media_url" }), { status: 400 });
       }
 
-      const hostAllowed = ALLOWED_HOST_SUFFIXES.some((suffix) =>
-        parsedMediaUrl.hostname === suffix || parsedMediaUrl.hostname.endsWith("." + suffix)
-      );
-      if (!hostAllowed) {
+      if (!isHostAllowed(parsedMediaUrl.hostname)) {
         return new Response(JSON.stringify({ ok: false, description: `Host not allowed: ${parsedMediaUrl.hostname}` }), { status: 403 });
       }
 
@@ -282,10 +317,7 @@ export default {
       return new Response("Invalid protocol", { status: 400 });
     }
 
-    const hostAllowed = ALLOWED_HOST_SUFFIXES.some((suffix) =>
-      srcUrl.hostname === suffix || srcUrl.hostname.endsWith("." + suffix)
-    );
-    if (!hostAllowed) {
+    if (!isHostAllowed(srcUrl.hostname)) {
       return new Response(`Host not allowed: ${srcUrl.hostname}`, { status: 403 });
     }
 

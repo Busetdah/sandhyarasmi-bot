@@ -148,7 +148,7 @@ def get_aria2c_cmd_args() -> list[str]:
     if shutil.which("aria2c"):
         return [
             "--downloader", "aria2c",
-            "--downloader-args", "aria2c:-s 8 -x 8 -k 1M -j 8 --min-split-size=1M",
+            "--downloader-args", "aria2c:-s 16 -x 16 -k 1M -j 16 --min-split-size=1M",
         ]
     return []
 
@@ -1026,7 +1026,7 @@ def extract_tiktok(url: str) -> dict | None:
                 # 1. Try POST with hd=1 first
                 try:
                     log.info("Querying TikTok via TikWM (%s) for %s", ep, cand_u)
-                    resp = HTTP_SESSION.post(ep, data={"url": cand_u, "hd": "1"}, timeout=4)
+                    resp = HTTP_SESSION.post(ep, data={"url": cand_u, "hd": "1"}, timeout=2.5)
                     if resp.status_code == 200:
                         res_json = resp.json()
                         if res_json.get("code") == 0:
@@ -1057,7 +1057,7 @@ def extract_tiktok(url: str) -> dict | None:
                 # 2. Try GET fallback if POST returned error and TikWM is not down
                 if not tikwm_down:
                     try:
-                        resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_u)}&hd=1", timeout=4)
+                        resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_u)}&hd=1", timeout=2.5)
                         if resp.status_code == 200:
                             res_json = resp.json()
                             if res_json.get("code") == 0:
@@ -3878,7 +3878,39 @@ async def download_and_send_via_ytdlp(
                 pass
 
         # Probe media: inspect width, height, duration, thumbnail
-        w, h, dur, thumb_bytes = await asyncio.to_thread(extract_video_meta_and_thumb_file, actual_file)
+        w, h, dur, thumb_bytes = None, None, None, None
+        if info:
+            w = info.get("width")
+            h = info.get("height")
+            if info.get("duration"):
+                try:
+                    dur = int(float(info["duration"]))
+                except (ValueError, TypeError):
+                    pass
+
+        # If metadata is missing, probe with ffprobe
+        if not w or not h or not dur:
+            w_p, h_p, dur_p, tb_p = await asyncio.to_thread(extract_video_meta_and_thumb_file, actual_file)
+            w = w or w_p
+            h = h or h_p
+            dur = dur or dur_p
+            thumb_bytes = tb_p
+        elif info and info.get("thumbnail"):
+            # Fetch thumbnail image directly from URL instead of slow ffmpeg frame decode
+            try:
+                r_th = await asyncio.to_thread(HTTP_SESSION.get, info["thumbnail"], headers={"User-Agent": "Mozilla/5.0"}, timeout=3)
+                if r_th.status_code == 200 and r_th.content:
+                    thumb_bytes = r_th.content
+            except Exception:
+                pass
+
+        if not thumb_bytes and (w and h):
+            # Fallback to ffmpeg thumbnail only if still no thumbnail
+            try:
+                _, _, _, thumb_bytes = await asyncio.to_thread(extract_video_meta_and_thumb_file, actual_file)
+            except Exception:
+                pass
+
         thumb_file = io.BytesIO(thumb_bytes) if thumb_bytes else None
         if thumb_file:
             thumb_file.name = "thumb.jpg"
@@ -4224,8 +4256,35 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
 
         can_try_relay = not filesize or filesize <= MAX_RELAY_BYTES
 
-        # Tier 1: Attempt In-Place Edit First (editMessageMedia via Direct URL Relay if <= MAX_RELAY_BYTES)
-        if can_try_relay and status_msg:
+        # Tier 1: Cloudflare Worker Cloud-Upload (True Zero-Download up to 50MB in ~1.5s)
+        # Directly downloads from CDN via Cloudflare 10 Gbps and multipart-uploads to Telegram editMessageMedia.
+        if not file_id and not was_edited and WORKER_BASE_URL and direct and direct.get("url") and (not filesize or filesize <= 50 * 1024 * 1024):
+            status_id = status_msg.message_id if status_msg else None
+            cloud_res = await cloud_upload_via_worker(
+                media_url=direct["url"],
+                chat_id=message.chat_id,
+                caption=caption,
+                kind=kind,
+                duration=duration,
+                width=width,
+                height=height,
+                thumbnail_url=direct.get("thumbnail"),
+                status_msg_id=status_id,
+            )
+            if cloud_res:
+                file_id = cloud_res.get("file_id", "")
+                if status_id and cloud_res.get("message_id") == status_id:
+                    was_edited = True
+                elif status_msg:
+                    try:
+                        await status_msg.delete()
+                    except Exception:
+                        pass
+                    status_msg = None
+
+        # Tier 2: Direct URL Relay via Telegram Bot API (if Cloud-Upload was skipped or failed, and <= MAX_RELAY_BYTES)
+        url_fetch_failed = False
+        if not file_id and not was_edited and can_try_relay and status_msg:
             try:
                 if kind == "photo":
                     sent = await status_msg.edit_media(
@@ -4274,10 +4333,13 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                     was_edited = True
                     log.info("In-place editMessageMedia succeeded for animation: %s", url)
             except Exception as e_edit:
+                err_str = str(e_edit).lower()
+                if "failed to get http url content" in err_str or "wrong type" in err_str or "bad request" in err_str:
+                    url_fetch_failed = True
                 log.info("edit_media in-place fallback to direct send: %s", e_edit)
 
-        # Tier 1: Fallback to direct reply send if not edited in-place (and <= MAX_RELAY_BYTES)
-        if can_try_relay and not was_edited and not file_id:
+        # Tier 2 Fallback: Direct reply send if not edited in-place (and URL fetch did not fail)
+        if can_try_relay and not was_edited and not file_id and not url_fetch_failed:
             try:
                 if kind == "animation":
                     sent = await message.reply_animation(
@@ -4324,39 +4386,15 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                             pass
                     return
 
-                log.warning("Direct URL relay failed for %s: %s (will try cloud-upload or buffer fallback)", url, e)
+                log.warning("Direct URL relay failed for %s: %s (will try buffer fallback)", url, e)
 
-        # Tier 1.5: Cloudflare Worker Cloud-Upload (True Zero-Download for files up to 50MB)
-        if not file_id and not was_edited and direct and direct.get("url") and (not filesize or filesize <= 50 * 1024 * 1024):
-            status_id = status_msg.message_id if status_msg else None
-            cloud_res = await cloud_upload_via_worker(
-                media_url=direct["url"],
-                chat_id=message.chat_id,
-                caption=caption,
-                kind=kind,
-                duration=duration,
-                width=width,
-                height=height,
-                thumbnail_url=direct.get("thumbnail"),
-                status_msg_id=status_id,
-            )
-            if cloud_res:
-                file_id = cloud_res.get("file_id", "")
-                if status_id and cloud_res.get("message_id") == status_id:
-                    was_edited = True
-                elif status_msg:
-                    try:
-                        await status_msg.delete()
-                    except Exception:
-                        pass
-                    status_msg = None
-
-        # Tier 2: Stream Buffer Upload in RAM Fallback (if Tier 1 & Tier 1.5 failed or skipped)
+        # Tier 3: Stream Buffer Upload in RAM Fallback (if Tier 1 & Tier 2 failed or skipped)
         if not file_id and not was_edited:
             uploaded = False
             try:
-                r = await asyncio.to_thread(HTTP_SESSION.get, relay_url, timeout=35)
-                if (r.status_code != 200 or not r.content) and direct and direct.get("url"):
+                fetch_url = direct["url"] if (url_fetch_failed and direct and direct.get("url")) else relay_url
+                r = await asyncio.to_thread(HTTP_SESSION.get, fetch_url, timeout=35)
+                if (r.status_code != 200 or not r.content) and direct and direct.get("url") and fetch_url != direct["url"]:
                     log.info("Relay URL fetch failed (%d), falling back to direct URL fetch for %s", r.status_code, url)
                     r = await asyncio.to_thread(HTTP_SESSION.get, direct["url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=35)
                 if r.status_code == 200 and r.content:
