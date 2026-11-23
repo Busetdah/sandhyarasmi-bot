@@ -3281,11 +3281,10 @@ def format_new_model_alert(model: dict) -> str:
         f"{prov_icon} <b>Provider:</b> {html.escape(model['provider'])}\n"
         f"🏷️ <b>Model:</b> {html.escape(model['name'])}\n"
         f"🆔 <code>{html.escape(model['id'])}</code>\n"
-        f"🧠 <b>Context Window:</b> <code>{ctx}</code>\n"
+        f"🧠 <b>Context Window:</b> <code>{ctx}</code>"
     )
     if desc:
-        msg += f"\n📝 <i>{html.escape(desc)}</i>\n"
-    msg += "\n🔔 <i>Notifikasi otomatis oleh SandhyaRasmi AI Watcher</i>"
+        msg += f"\n\n📝 <i>{html.escape(desc)}</i>"
     return msg
 
 
