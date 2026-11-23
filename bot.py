@@ -15,6 +15,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -77,6 +78,7 @@ CACHE_RETENTION_DAYS = int(os.environ.get("CACHE_RETENTION_DAYS", "60"))
 EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", 30))
 COURTESY_DELAY = float(os.environ.get("COURTESY_DELAY", 0.0))
 RATE_LIMIT_SECONDS = float(os.environ.get("RATE_LIMIT_SECONDS", 2.0))
+AI_CHECK_INTERVAL_SECONDS = int(os.environ.get("AI_CHECK_INTERVAL_SECONDS", 1800))
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -327,6 +329,18 @@ def init_db():
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_group_messages_chat ON group_messages(chat_id, created_at)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS known_ai_models (
+            id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            name TEXT NOT NULL,
+            context_length INTEGER,
+            description TEXT,
+            created_timestamp INTEGER,
+            discovered_at REAL NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_known_ai_models_provider ON known_ai_models(provider, created_timestamp)")
     try:
         conn.execute("ALTER TABLE cache ADD COLUMN caption TEXT")
     except sqlite3.OperationalError:
@@ -355,6 +369,7 @@ def init_db():
 
 
 DB = init_db()
+DB_LOCK = threading.Lock()
 
 OWNER_USERNAMES = {"thisistag"}
 OWNER_USER_IDS: set[int] = set()
@@ -2897,8 +2912,11 @@ def get_main_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📖 Panduan Cookies", callback_data="btn_cookie_guide"),
         ],
         [
-            InlineKeyboardButton("🗑️ Hapus Cookies Saya", callback_data="btn_cookie_clear"),
+            InlineKeyboardButton("🤖 Model AI Terbaru", callback_data="btn_ai_models"),
             InlineKeyboardButton("ℹ️ Daftar Fitur", callback_data="btn_help_features"),
+        ],
+        [
+            InlineKeyboardButton("🗑️ Hapus Cookies Saya", callback_data="btn_cookie_clear"),
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3178,6 +3196,206 @@ async def clear_cookies_command(update: Update, context: ContextTypes.DEFAULT_TY
         )
 
 
+# ---------------------------------------------------------------------------
+# AI Model Watcher (Google Gemini, Anthropic Claude, OpenAI ChatGPT)
+# ---------------------------------------------------------------------------
+
+def fetch_ai_models_sync() -> list[dict]:
+    """Fetch latest AI models for Google Gemini, Anthropic Claude, and OpenAI via OpenRouter public API."""
+    try:
+        url = "https://openrouter.ai/api/v1/models"
+        resp = HTTP_SESSION.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        if resp.status_code != 200:
+            log.warning("OpenRouter models API returned status %d", resp.status_code)
+            return []
+        data = resp.json().get("data", [])
+
+        provider_map = {
+            "google/": "Google Gemini",
+            "anthropic/": "Anthropic Claude",
+            "openai/": "OpenAI (ChatGPT)",
+        }
+
+        results = []
+        for m in data:
+            mid = m.get("id", "")
+            if mid.endswith(":batch") or mid.endswith(":free"):
+                continue
+            for prefix, prov_name in provider_map.items():
+                if mid.startswith(prefix):
+                    results.append({
+                        "id": mid,
+                        "provider": prov_name,
+                        "name": m.get("name") or mid,
+                        "context_length": m.get("context_length"),
+                        "description": m.get("description") or "",
+                        "created_timestamp": m.get("created") or 0,
+                    })
+                    break
+        return results
+    except Exception as e:
+        log.warning("fetch_ai_models_sync error: %s", e)
+        return []
+
+
+def sync_and_detect_new_ai_models() -> tuple[list[dict], bool]:
+    """
+    Sync models with SQLite database.
+    Returns: (newly_discovered_models, is_initial_seed)
+    """
+    latest_models = fetch_ai_models_sync()
+    if not latest_models:
+        return [], False
+
+    with DB_LOCK:
+        cursor = DB.cursor()
+        count = cursor.execute("SELECT COUNT(*) FROM known_ai_models").fetchone()[0]
+        is_initial_seed = (count == 0)
+
+        new_models = []
+        now = time.time()
+        for m in latest_models:
+            row = cursor.execute("SELECT 1 FROM known_ai_models WHERE id = ?", (m["id"],)).fetchone()
+            if not row:
+                cursor.execute(
+                    """INSERT OR IGNORE INTO known_ai_models 
+                       (id, provider, name, context_length, description, created_timestamp, discovered_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (m["id"], m["provider"], m["name"], m["context_length"], m["description"], m["created_timestamp"], now)
+                )
+                if not is_initial_seed:
+                    new_models.append(m)
+        DB.commit()
+    return new_models, is_initial_seed
+
+
+def format_new_model_alert(model: dict) -> str:
+    prov_icon = "🟢" if "Google" in model["provider"] else ("🟣" if "Claude" in model["provider"] else "🔵")
+    ctx = f"{model['context_length']:,} tokens" if model.get("context_length") else "N/A"
+    desc = model.get("description", "").strip()
+    if len(desc) > 200:
+        desc = desc[:197] + "..."
+
+    msg = (
+        f"🚨 <b>MODEL AI BARU TERDETEKSI!</b>\n\n"
+        f"{prov_icon} <b>Provider:</b> {html.escape(model['provider'])}\n"
+        f"🏷️ <b>Model:</b> {html.escape(model['name'])}\n"
+        f"🆔 <code>{html.escape(model['id'])}</code>\n"
+        f"🧠 <b>Context Window:</b> <code>{ctx}</code>\n"
+    )
+    if desc:
+        msg += f"\n📝 <i>{html.escape(desc)}</i>\n"
+    msg += "\n🔔 <i>Notifikasi otomatis oleh SandhyaRasmi AI Watcher</i>"
+    return msg
+
+
+async def build_aimodels_text() -> str:
+    latest_models = await asyncio.to_thread(fetch_ai_models_sync)
+    if not latest_models:
+        return "⚠️ Gagal mengambil data model AI. Silakan coba lagi nanti."
+
+    grouped = {"Google Gemini": [], "Anthropic Claude": [], "OpenAI (ChatGPT)": []}
+    for m in latest_models:
+        prov = m.get("provider")
+        if prov in grouped:
+            grouped[prov].append(m)
+
+    for k in grouped:
+        grouped[k].sort(key=lambda x: x.get("created_timestamp", 0), reverse=True)
+
+    msg_parts = ["🤖 <b>Model AI Terbaru (Gemini, Claude, ChatGPT):</b>\n"]
+    icons = {"Google Gemini": "🟢", "Anthropic Claude": "🟣", "OpenAI (ChatGPT)": "🔵"}
+
+    for prov, mlist in grouped.items():
+        icon = icons.get(prov, "▫️")
+        msg_parts.append(f"{icon} <b>{prov}:</b>")
+        for m in mlist[:3]:
+            name = m.get("name") or m.get("id")
+            mid = m.get("id")
+            c_len = m.get("context_length")
+            ctx_str = f" • <i>{c_len:,} ctx</i>" if c_len else ""
+            c_time = m.get("created_timestamp")
+            if c_time:
+                t_str = time.strftime("%d %b %Y", time.localtime(c_time))
+                time_str = f" ({t_str})"
+            else:
+                time_str = ""
+            msg_parts.append(f"• <b>{html.escape(name)}</b>{ctx_str}{time_str}\n  <code>{html.escape(mid)}</code>")
+        msg_parts.append("")
+
+    msg_parts.append("ℹ️ <i>Bot memonitor rilis model baru Gemini, Claude & ChatGPT secara otomatis.</i>")
+    return "\n".join(msg_parts)
+
+
+async def ai_model_watcher_task(bot):
+    """Background task to periodically monitor new releases for Gemini, Claude, and ChatGPT."""
+    log.info("Starting AI Model Watcher background task (interval: %ds)...", AI_CHECK_INTERVAL_SECONDS)
+    await asyncio.sleep(10.0)
+
+    while True:
+        try:
+            new_models, is_seed = await asyncio.to_thread(sync_and_detect_new_ai_models)
+            if is_seed:
+                log.info("AI Model Watcher: Initial database seed complete.")
+            elif new_models:
+                log.info("AI Model Watcher: %d new model(s) detected!", len(new_models))
+                with DB_LOCK:
+                    chats = [r[0] for r in DB.execute("SELECT chat_id FROM allowed_chats").fetchall()]
+
+                for m in new_models:
+                    text = format_new_model_alert(m)
+                    for cid in chats:
+                        try:
+                            await bot.send_message(chat_id=cid, text=text, parse_mode=ParseMode.HTML)
+                            await asyncio.sleep(0.5)
+                        except Exception as e_send:
+                            log.warning("Failed to send AI model alert to %s: %s", cid, e_send)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.warning("AI Model Watcher loop error: %s", e)
+
+        await asyncio.sleep(AI_CHECK_INTERVAL_SECONDS)
+
+
+async def aimodels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show the latest models for Gemini, Claude, and ChatGPT."""
+    message = update.effective_message
+    if not message:
+        return
+    if message.chat.type != ChatType.PRIVATE and not is_chat_allowed(message.chat.id, message.chat.type):
+        return
+
+    status_msg = await message.reply_text("🔍 Mengambil data model AI terbaru...")
+    text = await build_aimodels_text()
+    keyboard = [
+        [InlineKeyboardButton("🔄 Refresh Model", callback_data="btn_ai_models")],
+    ]
+    await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def checkai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manually trigger immediate AI model check."""
+    message = update.effective_message
+    if not message:
+        return
+    if message.chat.type != ChatType.PRIVATE and not is_chat_allowed(message.chat.id, message.chat.type):
+        return
+
+    status_msg = await message.reply_text("🔄 Memeriksa update model baru untuk Gemini, Claude, & ChatGPT...")
+
+    new_models, is_seed = await asyncio.to_thread(sync_and_detect_new_ai_models)
+    if is_seed:
+        await status_msg.edit_text("✅ Inisialisasi database model AI selesai (semua model saat ini tersimpan).")
+    elif new_models:
+        await status_msg.edit_text(f"🚨 Ditemukan <b>{len(new_models)}</b> model AI baru!", parse_mode=ParseMode.HTML)
+        for m in new_models:
+            alert_text = format_new_model_alert(m)
+            await message.reply_text(alert_text, parse_mode=ParseMode.HTML)
+    else:
+        await status_msg.edit_text("✅ Belum ada model AI baru yang dirilis. Semua model Gemini, Claude, dan ChatGPT sudah up-to-date!")
+
+
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
@@ -3240,10 +3458,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         ]
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=InlineKeyboardMarkup(keyboard))
 
+    elif data == "btn_ai_models":
+        text = await build_aimodels_text()
+        keyboard = [
+            [InlineKeyboardButton("🔄 Refresh Model", callback_data="btn_ai_models")],
+            [InlineKeyboardButton("🔙 Menu Utama", callback_data="btn_main_menu")],
+        ]
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(keyboard))
+
     elif data == "btn_help_features":
         text = (
             "ℹ️ **Daftar Fitur & Perintah Bot**:\n\n"
-            "🤖 **Fitur AI Mandiri (Local LLM & SearXNG)**:\n"
+            "🤖 **Fitur AI & Model Watcher**:\n"
+            "• `/aimodels` - Daftar rilis model AI terbaru (Gemini, Claude, ChatGPT)\n"
+            "• `/checkai` - Cek update rilis model AI baru saat ini juga\n"
             "• `/tanya <soal/kode>` - Tanya instan, benerin error Python, rumus, dsb.\n"
             "• `/riset <topik>` - Riset mendalam (ambil 4 sumber internet & simpulkan).\n\n"
             "🚀 **Kirimkan Link Media di Grup**:\n"
@@ -4634,6 +4862,8 @@ async def post_init(application: Application):
     """Set bot commands list on Telegram."""
     commands = [
         BotCommand("start", "Mulai & Tampilkan Menu Utama"),
+        BotCommand("aimodels", "Lihat Model AI Terbaru (Gemini, Claude, ChatGPT)"),
+        BotCommand("checkai", "Cek Update Model AI Sekarang"),
         BotCommand("cookies", "Status Cookies"),
         BotCommand("clearcookies", "Hapus Cookies Milik Anda"),
         BotCommand("ping", "Cek Status Bot"),
@@ -4653,6 +4883,10 @@ async def post_init(application: Application):
     task_wifi = asyncio.create_task(wifi_keepalive_heartbeat(), name="wifi_keepalive")
     BACKGROUND_TASKS.add(task_wifi)
     task_wifi.add_done_callback(BACKGROUND_TASKS.discard)
+
+    task_ai = asyncio.create_task(ai_model_watcher_task(application.bot), name="ai_model_watcher")
+    BACKGROUND_TASKS.add(task_ai)
+    task_ai.add_done_callback(BACKGROUND_TASKS.discard)
 
 
 # ---------------------------------------------------------------------------
@@ -4720,6 +4954,9 @@ def main():
     app.add_handler(CommandHandler("pausecookies", pause_cookies_command))
     app.add_handler(CommandHandler("resumecookies", resume_cookies_command))
     app.add_handler(CommandHandler("clearcookies", clear_cookies_command))
+    app.add_handler(CommandHandler("aimodels", aimodels_command))
+    app.add_handler(CommandHandler("aiwatch", aimodels_command))
+    app.add_handler(CommandHandler("checkai", checkai_command))
     app.add_handler(CallbackQueryHandler(handle_callback_query, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
