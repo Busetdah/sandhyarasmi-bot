@@ -26,6 +26,16 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
+try:
+    import lxml  # noqa: F401
+    BS4_PARSER = "lxml"
+except ImportError:
+    BS4_PARSER = "html.parser"
+
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -118,7 +128,6 @@ PROCESS_LOCK = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTS)
 BACKGROUND_TASKS: set[asyncio.Task] = set()
 TIKWM_DOWN_UNTIL: float = 0.0
 USER_LAST_SEEN: dict[int, float] = {}
-USER_AI_LAST_SEEN: dict[int, float] = {}
 
 # High-performance HTTP Session with Keep-Alive connection pooling
 HTTP_SESSION = requests.Session()
@@ -129,6 +138,18 @@ _http_adapter = HTTPAdapter(
 )
 HTTP_SESSION.mount("http://", _http_adapter)
 HTTP_SESSION.mount("https://", _http_adapter)
+
+_CURL_LOCAL = threading.local()
+
+
+def get_curl_session():
+    """Return a thread-local curl_cffi Chrome session to reuse TLS connections across requests."""
+    sess = getattr(_CURL_LOCAL, "session", None)
+    if sess is None:
+        from curl_cffi import requests as creq
+        sess = creq.Session(impersonate="chrome")
+        _CURL_LOCAL.session = sess
+    return sess
 
 
 def get_fast_temp_dir() -> str:
@@ -420,64 +441,6 @@ def remove_allowed_chat(chat_id: int):
 
 def get_all_allowed_chats():
     return DB.execute("SELECT chat_id, chat_title, added_by, added_at FROM allowed_chats ORDER BY added_at DESC").fetchall()
-
-
-def save_group_message(chat_id: int, chat_title: str, user_id: int, user_name: str, text: str):
-    try:
-        now = time.time()
-        DB.execute(
-            "INSERT INTO group_messages (chat_id, chat_title, user_id, user_name, text, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (chat_id, chat_title, user_id, user_name, text, now)
-        )
-        DB.commit()
-        # Keep buffer lightweight: max 150 rows per chat
-        DB.execute(
-            """DELETE FROM group_messages WHERE chat_id = ? AND id NOT IN (
-                SELECT id FROM group_messages WHERE chat_id = ? ORDER BY id DESC LIMIT 150
-            )""",
-            (chat_id, chat_id)
-        )
-        DB.commit()
-    except Exception as e:
-        log.warning("Failed to save group message: %s", e)
-
-
-def get_recent_group_messages(chat_id: int, limit: int = 60) -> list[dict]:
-    try:
-        rows = DB.execute(
-            "SELECT user_name, text, created_at FROM group_messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
-            (chat_id, limit)
-        ).fetchall()
-        return [{"user_name": r[0], "text": r[1], "created_at": r[2]} for r in reversed(rows)]
-    except Exception as e:
-        log.warning("Failed to get group messages: %s", e)
-        return []
-
-
-def get_user_recent_messages(username: str = "", user_id: int = 0, limit: int = 35) -> list[str]:
-    try:
-        clean_user = username.lstrip("@").lower() if username else ""
-        if user_id and clean_user:
-            rows = DB.execute(
-                "SELECT text FROM group_messages WHERE user_id = ? OR lower(user_name) LIKE ? ORDER BY id DESC LIMIT ?",
-                (user_id, f"%{clean_user}%", limit)
-            ).fetchall()
-        elif user_id:
-            rows = DB.execute(
-                "SELECT text FROM group_messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-                (user_id, limit)
-            ).fetchall()
-        elif clean_user:
-            rows = DB.execute(
-                "SELECT text FROM group_messages WHERE lower(user_name) LIKE ? ORDER BY id DESC LIMIT ?",
-                (f"%{clean_user}%", limit)
-            ).fetchall()
-        else:
-            return []
-        return [r[0] for r in reversed(rows)]
-    except Exception as e:
-        log.warning("Failed to get user messages: %s", e)
-        return []
 
 
 def rebuild_active_cookies_pool():
@@ -1125,7 +1088,7 @@ def extract_reddit(url: str) -> dict | None:
         log.info("Querying Reddit via vxreddit: %s", vx_url)
         resp = HTTP_SESSION.get(vx_url, headers={"User-Agent": "TelegramBot (like TwitterBot)"}, timeout=EXTRACT_TIMEOUT)
         if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, "html.parser")
+            soup = BeautifulSoup(resp.text, BS4_PARSER)
 
             def meta(prop):
                 tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
@@ -1210,6 +1173,23 @@ def extract_reddit(url: str) -> dict | None:
     return ytdlp_extract(url)
 
 
+class _YtdlpSilentLogger:
+    def __init__(self):
+        self.errors: list[str] = []
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        self.errors.append(str(msg))
+
+
 def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
     is_ig = "instagram.com" in url.lower()
     is_fb = "facebook.com" in url.lower() or "fb.watch" in url.lower()
@@ -1227,26 +1207,10 @@ def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
                 clean_target = clean_target.replace("&", "?", 1)
             clean_target = clean_target.rstrip("?&")
 
-    cmd = ["yt-dlp", "-j", "--no-playlist", "--no-warnings"]
-    if is_yt:
-        cmd.extend(["--extractor-args", "youtube:player_client=default,ios"])
-    # Supply cookies if URL is Instagram, Facebook, or TikTok (where user cookies belong)
-    if use_cookies and has_active_cookies() and (is_ig or is_fb or is_tt):
-        cmd.extend(["--cookies", COOKIES_FILE_PATH])
-    cmd.append(clean_target)
+    use_ck = bool(use_cookies and has_active_cookies() and (is_ig or is_fb or is_tt))
+    log.info("Running yt-dlp in-process (cookies=%s, is_yt=%s) for %s", use_ck, is_yt, clean_target)
 
-    log.info("Running yt-dlp (cookies=%s, is_yt=%s) for %s", bool(use_cookies and has_active_cookies() and (is_ig or is_fb or is_tt)), is_yt, clean_target)
-    try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=EXTRACT_TIMEOUT
-        )
-    except subprocess.TimeoutExpired:
-        log.warning("yt-dlp timed out for %s", url)
-        return None
-
-    if result.returncode != 0:
-        err_out = result.stderr.strip() if result.stderr else ""
-        log.info("yt-dlp could not extract %s: %s", url, err_out[-300:])
+    def _error_payload_from_msg(err_out: str) -> dict | None:
         if "This post may not be comfortable for some audiences" in err_out or "Log in for access" in err_out:
             return {
                 "_kind": "error",
@@ -1267,34 +1231,85 @@ def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
             }
         return None
 
-    try:
-        data = json.loads(result.stdout.strip().splitlines()[-1])
-        if data.get("entries"):
-            album_items = []
-            for entry in data["entries"]:
-                if not entry:
-                    continue
-                k = "photo" if entry.get("ext") in ("jpg", "jpeg", "png", "webp") else "video"
-                u = entry.get("url")
-                if not u and entry.get("formats"):
-                    u = entry["formats"][-1].get("url")
-                if u:
-                    album_items.append({"url": u, "kind": k})
-            
-            if album_items:
-                log.info("yt-dlp returned album with %d entries", len(album_items))
-                return {
-                    "_kind": "album",
-                    "items": album_items,
-                    "title": data.get("title") or "",
-                    "description": data.get("description") or "",
-                    "uploader": data.get("uploader") or data.get("channel") or "",
-                }
-                
-        return data
-    except (json.JSONDecodeError, IndexError) as e:
-        log.warning("Failed to decode yt-dlp json for %s: %s", url, e)
-        return None
+    data = None
+    if yt_dlp is not None:
+        ydl_logger = _YtdlpSilentLogger()
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "socket_timeout": min(15, EXTRACT_TIMEOUT),
+            "retries": 1,
+            "extractor_retries": 1,
+            "logger": ydl_logger,
+        }
+        if is_yt:
+            ydl_opts["extractor_args"] = {"youtube": {"player_client": ["default", "ios"]}}
+        if use_ck:
+            ydl_opts["cookiefile"] = COOKIES_FILE_PATH
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                raw_info = ydl.extract_info(clean_target, download=False)
+                data = ydl.sanitize_info(raw_info) if raw_info else None
+        except Exception as exc:
+            err_parts = ydl_logger.errors + [str(exc)]
+            err_out = "\n".join(p for p in err_parts if p).strip()
+            log.info("yt-dlp could not extract %s: %s", url, err_out[-300:])
+            return _error_payload_from_msg(err_out)
+
+        if not data:
+            if ydl_logger.errors:
+                err_out = "\n".join(ydl_logger.errors).strip()
+                log.info("yt-dlp returned empty metadata for %s: %s", url, err_out[-300:])
+                return _error_payload_from_msg(err_out)
+            return None
+    else:
+        cmd = ["yt-dlp", "-j", "--no-playlist", "--no-warnings"]
+        if is_yt:
+            cmd.extend(["--extractor-args", "youtube:player_client=default,ios"])
+        if use_ck:
+            cmd.extend(["--cookies", COOKIES_FILE_PATH])
+        cmd.append(clean_target)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=EXTRACT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            log.warning("yt-dlp timed out for %s", url)
+            return None
+        if result.returncode != 0:
+            err_out = result.stderr.strip() if result.stderr else ""
+            log.info("yt-dlp could not extract %s: %s", url, err_out[-300:])
+            return _error_payload_from_msg(err_out)
+        try:
+            data = json.loads(result.stdout.strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError) as e:
+            log.warning("Failed to decode yt-dlp json for %s: %s", url, e)
+            return None
+
+    if data.get("entries"):
+        album_items = []
+        for entry in list(data["entries"]):
+            if not entry:
+                continue
+            k = "photo" if entry.get("ext") in ("jpg", "jpeg", "png", "webp") else "video"
+            u = entry.get("url")
+            if not u and entry.get("formats"):
+                u = entry["formats"][-1].get("url")
+            if u:
+                album_items.append({"url": u, "kind": k})
+
+        if album_items:
+            log.info("yt-dlp returned album with %d entries", len(album_items))
+            return {
+                "_kind": "album",
+                "items": album_items,
+                "title": data.get("title") or "",
+                "description": data.get("description") or "",
+                "uploader": data.get("uploader") or data.get("channel") or "",
+            }
+
+    return data
 
 
 def get_best_ig_media_url(node_or_media: dict, is_vid: bool) -> str:
@@ -1519,10 +1534,8 @@ def extract_ig_polaris_web(clean_url: str, shortcode: str) -> dict | None:
     if not shortcode:
         return None
     try:
-        from curl_cffi import requests as creq
-        resp = creq.get(
+        resp = get_curl_session().get(
             f"https://www.instagram.com/p/{shortcode}/",
-            impersonate="chrome",
             timeout=15,
         )
         if resp.status_code != 200 or "xig_polaris_media" not in resp.text:
@@ -1728,7 +1741,7 @@ def extract_ig_embed(clean_url: str) -> dict | None:
             }
 
         # 3. DOM fallback (when Instagram sets contextJSON:null on embed page)
-        soup_emb = BeautifulSoup(html_text, "html.parser")
+        soup_emb = BeautifulSoup(html_text, BS4_PARSER)
         emb_img = soup_emb.find("img", class_="EmbeddedMediaImage")
         if emb_img and emb_img.get("src"):
             img_u = html.unescape(emb_img["src"]).replace("&amp;", "&")
@@ -2117,7 +2130,7 @@ def extract_threads_embed(shortcode: str) -> dict | None:
             return None
 
         embed_html = resp.text
-        soup_embed = BeautifulSoup(embed_html, "html.parser")
+        soup_embed = BeautifulSoup(embed_html, BS4_PARSER)
 
         # 1. Author
         uploader = ""
@@ -2299,7 +2312,7 @@ def extract_threads(url: str) -> dict | None:
         if resp.status_code != 200:
             return None
         html_text = resp.text
-        soup = BeautifulSoup(html_text, "html.parser")
+        soup = BeautifulSoup(html_text, BS4_PARSER)
 
         og_title = ""
         og_desc = ""
@@ -2441,7 +2454,7 @@ def og_scrape_fallback(url: str) -> dict | None:
             }
         return None
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(resp.text, BS4_PARSER)
 
     def meta(prop):
         tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
@@ -2605,7 +2618,7 @@ def extract_facebook(url: str) -> dict | None:
         log.warning("Facebook request failed for %s", clean_url)
         return None
 
-    soup = BeautifulSoup(html_text, "html.parser")
+    soup = BeautifulSoup(html_text, BS4_PARSER)
 
     def meta(prop):
         tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
@@ -2822,7 +2835,6 @@ def extract_facebook(url: str) -> dict | None:
     # 5b. If crawler HTML substituted lookaside.fbsbx.com or omitted scontent URLs, fetch resolved permalink via curl_cffi Chrome impersonation
     if not images_by_key:
         try:
-            from curl_cffi import requests as creq
             fb_cookies = None
             if cookies_jar:
                 cdict = {c.name: c.value for c in cookies_jar if "facebook.com" in (c.domain or "")}
@@ -2832,8 +2844,13 @@ def extract_facebook(url: str) -> dict | None:
             for cand_u in [getattr(resp, "url", None), og_url]:
                 if cand_u and cand_u not in cc_targets:
                     cc_targets.append(cand_u)
+            if fb_cookies:
+                from curl_cffi import requests as creq
+                cc_sess = creq.Session(impersonate="chrome")
+            else:
+                cc_sess = get_curl_session()
             for target_u in cc_targets:
-                r_cc = creq.get(target_u, impersonate="chrome", cookies=fb_cookies, allow_redirects=True, timeout=15)
+                r_cc = cc_sess.get(target_u, cookies=fb_cookies, allow_redirects=True, timeout=15) if fb_cookies else cc_sess.get(target_u, allow_redirects=True, timeout=15)
                 if r_cc.status_code == 200 and "fbcdn.net" in r_cc.text:
                     single_media_urls = []
                     for sc_text in re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', r_cc.text, re.DOTALL):
@@ -2928,7 +2945,7 @@ def extract_facebook(url: str) -> dict | None:
                     p_text = p_resp.text
                     for ld_m in re.finditer(r'"contentUrl"\s*:\s*"([^"]+)"', p_text):
                         add_image_candidate(ld_m.group(1))
-                    p_soup = BeautifulSoup(p_text, "html.parser")
+                    p_soup = BeautifulSoup(p_text, BS4_PARSER)
                     for p_img in p_soup.find_all("img"):
                         for attr in ["data-src", "src"]:
                             v = p_img.get(attr)
