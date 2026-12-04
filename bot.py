@@ -804,6 +804,12 @@ def clean_metadata_fields(info: dict, url: str) -> tuple[str, str]:
     # 3. Clean Reddit and general symbols from uploader
     uploader = clean_uploader_text(uploader)
 
+    # 3b. Strip synthetic yt-dlp placeholder titles (when source post has empty caption)
+    if title and re.fullmatch(r"(?:TikTok|Instagram|Facebook|Threads|Twitter|X)\s+(?:video|photo|post)\s*#\d+", title, flags=re.IGNORECASE):
+        title = ""
+    if title and not desc and re.fullmatch(r"Video by [A-Za-z0-9_.]+", title, flags=re.IGNORECASE):
+        title = ""
+
     # 4. Clean caption description
     main_text = desc if desc and len(desc) > len(title) else (title or desc)
     main_text = re.sub(r"^\d+[\w.,]*\s+views?\s*[·•|\-]\s*\d+[\w.,]*\s+reactions?\s*[·•|\-]\s*", "", main_text, flags=re.IGNORECASE)
