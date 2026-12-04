@@ -3300,6 +3300,7 @@ def pick_direct_url(info: dict, max_bytes: int = 50 * 1024 * 1024) -> dict | Non
                 "width": info.get("width"),
                 "height": info.get("height"),
                 "duration": info.get("duration"),
+                "cookies": info.get("cookies"),
             })
 
     for f in info.get("formats") or []:
@@ -3325,6 +3326,7 @@ def pick_direct_url(info: dict, max_bytes: int = 50 * 1024 * 1024) -> dict | Non
             "width": f.get("width") or info.get("width"),
             "height": f.get("height") or info.get("height"),
             "duration": f.get("duration") or info.get("duration"),
+            "cookies": f.get("cookies") or info.get("cookies"),
         })
 
     def stream_quality_score(c: dict) -> tuple:
@@ -5200,12 +5202,23 @@ async def download_and_send_via_ytdlp(
 async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
     log.info("Processing link: %s", url)
 
-    # Send status message first for immediate visual response
+    # Send status message first for immediate visual response (with fast timeout + retry for stale idle NAT sockets)
     status_msg = None
-    try:
-        status_msg = await message.reply_text("⏳ Sedang memproses media...")
-    except Exception as e:
-        log.warning("Could not send status message: %s", e)
+    for attempt in range(2):
+        try:
+            status_msg = await message.reply_text(
+                "⏳ Sedang memproses media...",
+                connect_timeout=4.0,
+                read_timeout=6.0,
+                write_timeout=6.0,
+            )
+            break
+        except Exception as e:
+            if attempt == 0:
+                log.info("Status message attempt 1 failed (%s), retrying immediately...", e)
+                await asyncio.sleep(0.2)
+            else:
+                log.warning("Could not send status message after retry: %s", e)
 
     # Trigger native Telegram chat action in background task so network latency does not block status message
     try:
@@ -5451,6 +5464,13 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
 
         # Try to find a direct progressive stream (including YouTube progressive formats like format 18)
         direct = pick_direct_url(info)
+        direct_url_low = (direct.get("url") or "").lower() if direct else ""
+        if direct and (
+            ("tiktok.com" in direct_url_low and "webapp" in direct_url_low)
+            or bool(direct.get("cookies") and "tiktok" in direct_url_low)
+        ):
+            log.info("Cookie-gated TikTok yt-dlp stream detected; jumping straight to yt-dlp download for %s", url)
+            direct = None
         filesize = direct.get("filesize") if direct else None
 
         # If direct progressive stream is None (e.g. YouTube DASH video requiring audio/video merge): fallback to yt-dlp
@@ -5877,6 +5897,19 @@ async def wifi_keepalive_heartbeat() -> None:
         await asyncio.sleep(2.0)
 
 
+async def bot_pool_keepalive_task(bot) -> None:
+    """Keep the Bot API httpx connection pool warm so replies/uploads do not stall on dropped NAT sockets."""
+    log.info("Starting Telegram bot pool keepalive task...")
+    while True:
+        try:
+            await asyncio.sleep(150.0)
+            await bot.get_me(connect_timeout=5.0, read_timeout=8.0)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.debug("Telegram bot pool keepalive ping notice: %s", e)
+
+
 async def post_init(application: Application):
     """Set bot commands list on Telegram."""
     commands = [
@@ -5902,6 +5935,10 @@ async def post_init(application: Application):
     task_wifi = asyncio.create_task(wifi_keepalive_heartbeat(), name="wifi_keepalive")
     BACKGROUND_TASKS.add(task_wifi)
     task_wifi.add_done_callback(BACKGROUND_TASKS.discard)
+
+    task_pool = asyncio.create_task(bot_pool_keepalive_task(application.bot), name="bot_pool_keepalive")
+    BACKGROUND_TASKS.add(task_pool)
+    task_pool.add_done_callback(BACKGROUND_TASKS.discard)
 
     task_ai = asyncio.create_task(ai_model_watcher_task(application.bot), name="ai_model_watcher")
     BACKGROUND_TASKS.add(task_ai)
