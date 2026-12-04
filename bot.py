@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -19,7 +20,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -940,6 +941,8 @@ def extract_tiktok(url: str) -> dict | None:
         images = data.get("images")
         if images and isinstance(images, list) and len(images) > 0:
             log.info("TikTok photo slide detected with %d images", len(images))
+            m_info = data.get("music_info") if isinstance(data.get("music_info"), dict) else {}
+            tt_audio_url = data.get("music") or m_info.get("play") or ""
             return {
                 "_kind": "album",
                 "items": [{"url": img, "kind": "photo"} for img in images],
@@ -947,6 +950,11 @@ def extract_tiktok(url: str) -> dict | None:
                 "description": title,
                 "uploader": uploader,
                 "canonical_url": resolved_url or url,
+                "audio_url": tt_audio_url,
+                "audio_title": m_info.get("title") or "",
+                "audio_artist": m_info.get("author") or "",
+                "audio_start_ms": 0,
+                "audio_duration_ms": (m_info.get("duration") or 0) * 1000 if m_info.get("duration") else 0,
             }
 
         hd_play = data.get("hdplay")
@@ -1300,6 +1308,333 @@ def get_best_ig_media_url(node_or_media: dict, is_vid: bool) -> str:
         return node_or_media.get("display_url") or ""
 
 
+def ig_shortcode_to_media_id(shortcode: str) -> str | None:
+    """Convert an Instagram shortcode (e.g. DgRIFRkP37F) to its numeric media_id."""
+    if not shortcode:
+        return None
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    media_id = 0
+    for ch in shortcode:
+        idx = alphabet.find(ch)
+        if idx == -1:
+            return None
+        media_id = media_id * 64 + idx
+    return str(media_id)
+
+
+def extract_ig_music_info(media_obj: dict) -> dict:
+    """Extract attached background music/audio URL and metadata from an Instagram media dict."""
+    if not isinstance(media_obj, dict):
+        return {}
+
+    audio_url = ""
+    audio_title = ""
+    audio_artist = ""
+    audio_start_ms = 0
+    audio_duration_ms = 30000
+
+    # Check music_metadata / clips_metadata / music_info
+    music_meta = media_obj.get("music_metadata") if isinstance(media_obj.get("music_metadata"), dict) else {}
+    clips_meta = media_obj.get("clips_metadata") if isinstance(media_obj.get("clips_metadata"), dict) else {}
+    music_info = (
+        music_meta.get("music_info")
+        or clips_meta.get("music_info")
+        or media_obj.get("music_info")
+    )
+    if isinstance(music_info, dict):
+        asset = music_info.get("music_asset_info") if isinstance(music_info.get("music_asset_info"), dict) else {}
+        cons = music_info.get("music_consumption_info") if isinstance(music_info.get("music_consumption_info"), dict) else {}
+        audio_url = (
+            asset.get("progressive_download_url")
+            or asset.get("fast_start_progressive_download_url")
+            or ""
+        )
+        audio_title = asset.get("title") or ""
+        audio_artist = asset.get("display_artist") or ""
+        if not audio_artist and isinstance(asset.get("ig_artist"), dict):
+            audio_artist = asset["ig_artist"].get("username") or asset["ig_artist"].get("full_name") or ""
+        if cons.get("audio_asset_start_time_in_ms") is not None:
+            audio_start_ms = int(cons.get("audio_asset_start_time_in_ms") or 0)
+        elif isinstance(asset.get("highlight_start_times_in_ms"), list) and asset["highlight_start_times_in_ms"]:
+            audio_start_ms = int(asset["highlight_start_times_in_ms"][0] or 0)
+        if cons.get("overlap_duration_in_ms"):
+            audio_duration_ms = int(cons["overlap_duration_in_ms"])
+        elif asset.get("duration_in_ms"):
+            audio_duration_ms = min(int(asset["duration_in_ms"]), 60000)
+
+    # Check original_sound_info / seo_original_audio
+    orig_sound = (
+        clips_meta.get("original_sound_info")
+        or music_meta.get("original_sound_info")
+        or media_obj.get("original_sound_info")
+        or media_obj.get("seo_original_audio")
+    )
+    if not audio_url and isinstance(orig_sound, dict):
+        audio_url = orig_sound.get("progressive_download_url") or orig_sound.get("audio_asset_url") or ""
+        if not audio_title:
+            audio_title = orig_sound.get("original_audio_title") or "Original Audio"
+        if not audio_artist and isinstance(orig_sound.get("ig_artist"), dict):
+            audio_artist = orig_sound["ig_artist"].get("username") or ""
+        if orig_sound.get("duration_in_ms"):
+            audio_duration_ms = min(int(orig_sound["duration_in_ms"]), 60000)
+
+    if not audio_url:
+        return {}
+
+    return {
+        "audio_url": audio_url,
+        "audio_title": audio_title,
+        "audio_artist": audio_artist,
+        "audio_start_ms": audio_start_ms,
+        "audio_duration_ms": audio_duration_ms,
+    }
+
+
+def _pick_best_ig_candidate_url(candidates: list) -> tuple[str, int | None, int | None]:
+    """Pick highest-resolution uncropped URL from Instagram image_versions2.candidates."""
+    if not candidates or not isinstance(candidates, list):
+        return "", None, None
+    uncropped = [
+        c for c in candidates
+        if isinstance(c, dict) and c.get("url") and "stp=c" not in c["url"] and "_p150x150" not in c["url"]
+    ]
+    pool = uncropped or [c for c in candidates if isinstance(c, dict) and c.get("url")]
+    if not pool:
+        return "", None, None
+    best = max(pool, key=lambda c: ((c.get("width") or 0) * (c.get("height") or 0), 1 if "stp=" not in c["url"] else 0))
+    return best["url"], best.get("width"), best.get("height")
+
+
+def extract_ig_media_info_auth(media_id: str) -> dict | None:
+    """Query Instagram /api/v1/media/{media_id}/info/ with authenticated cookies (full-res media + music metadata)."""
+    if not media_id or not has_active_cookies():
+        return None
+    cookies_jar = get_loaded_cookiejar()
+    if not cookies_jar:
+        return None
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "X-IG-App-ID": "936619743392459",
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "*/*",
+        }
+        for host in ("https://www.instagram.com", "https://i.instagram.com"):
+            api_url = f"{host}/api/v1/media/{media_id}/info/"
+            resp = HTTP_SESSION.get(api_url, headers=headers, cookies=cookies_jar, timeout=12)
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            items_raw = data.get("items") or []
+            if not items_raw:
+                continue
+            item = items_raw[0]
+            user = item.get("user") or {}
+            username = user.get("username") or user.get("full_name") or ""
+            uploader = f"@{username}" if username else ""
+            cap_obj = item.get("caption")
+            caption = cap_obj.get("text", "") if isinstance(cap_obj, dict) else (cap_obj or "")
+            music_dict = extract_ig_music_info(item)
+
+            carousel = item.get("carousel_media") or []
+            if carousel:
+                media_items = []
+                for cm in carousel:
+                    vvers = cm.get("video_versions")
+                    if vvers and isinstance(vvers, list):
+                        best_v = max(vvers, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+                        if best_v.get("url"):
+                            media_items.append({"url": best_v["url"], "kind": "video"})
+                            continue
+                    img_cands = ((cm.get("image_versions2") or {}).get("candidates")) or []
+                    best_u, _, _ = _pick_best_ig_candidate_url(img_cands)
+                    if best_u:
+                        media_items.append({"url": best_u, "kind": "photo"})
+                if media_items:
+                    log.info("Instagram authenticated media info parsed %d carousel items (music=%s)", len(media_items), bool(music_dict))
+                    res = {
+                        "_kind": "album",
+                        "items": media_items,
+                        "title": caption,
+                        "description": caption,
+                        "uploader": uploader,
+                    }
+                    res.update(music_dict)
+                    return res
+
+            vvers = item.get("video_versions")
+            if vvers and isinstance(vvers, list):
+                best_v = max(vvers, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+                if best_v.get("url"):
+                    img_cands = ((item.get("image_versions2") or {}).get("candidates")) or []
+                    thumb_u, _, _ = _pick_best_ig_candidate_url(img_cands)
+                    res = {
+                        "formats": [],
+                        "url": best_v["url"],
+                        "thumbnail": thumb_u or None,
+                        "ext": "mp4",
+                        "filesize": None,
+                        "width": best_v.get("width") or item.get("original_width"),
+                        "height": best_v.get("height") or item.get("original_height"),
+                        "duration": item.get("video_duration"),
+                        "title": caption,
+                        "description": caption,
+                        "uploader": uploader,
+                        "_kind": "video",
+                    }
+                    res.update(music_dict)
+                    return res
+
+            img_cands = ((item.get("image_versions2") or {}).get("candidates")) or []
+            best_u, bw, bh = _pick_best_ig_candidate_url(img_cands)
+            if best_u:
+                log.info("Instagram authenticated media info parsed full-res photo (music=%s)", bool(music_dict))
+                res = {
+                    "formats": [],
+                    "url": best_u,
+                    "ext": "webp" if ".webp" in best_u.lower() else "jpg",
+                    "filesize": None,
+                    "width": bw or item.get("original_width"),
+                    "height": bh or item.get("original_height"),
+                    "title": caption,
+                    "description": caption,
+                    "uploader": uploader,
+                    "_kind": "photo",
+                }
+                res.update(music_dict)
+                return res
+    except Exception as e:
+        log.debug("extract_ig_media_info_auth failed for %s: %s", media_id, e)
+    return None
+
+
+def extract_ig_polaris_web(clean_url: str, shortcode: str) -> dict | None:
+    """Extract full-res Instagram photo/carousel post without cookies via Polaris SSR JSON (curl_cffi)."""
+    if not shortcode:
+        return None
+    try:
+        from curl_cffi import requests as creq
+        resp = creq.get(
+            f"https://www.instagram.com/p/{shortcode}/",
+            impersonate="chrome",
+            timeout=15,
+        )
+        if resp.status_code != 200 or "xig_polaris_media" not in resp.text:
+            return None
+
+        def _find_key(obj, key):
+            if isinstance(obj, dict):
+                if key in obj:
+                    return obj[key]
+                for v in obj.values():
+                    r = _find_key(v, key)
+                    if r is not None:
+                        return r
+            elif isinstance(obj, list):
+                for v in obj:
+                    r = _find_key(v, key)
+                    if r is not None:
+                        return r
+            return None
+
+        inner = None
+        for sc_text in re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', resp.text, re.DOTALL):
+            if "xig_polaris_media" not in sc_text:
+                continue
+            try:
+                parsed = json.loads(sc_text)
+                xm = _find_key(parsed, "xig_polaris_media")
+                if isinstance(xm, dict):
+                    cand_inner = xm.get("if_not_gated_logged_out") or xm
+                    if isinstance(cand_inner, dict) and (cand_inner.get("image_versions2") or cand_inner.get("carousel_media") or cand_inner.get("video_versions")):
+                        inner = cand_inner
+                        break
+            except Exception:
+                continue
+
+        if not inner:
+            return None
+
+        user = inner.get("user") or {}
+        username = user.get("username") or user.get("full_name") or ""
+        uploader = f"@{username}" if username else ""
+        cap_obj = inner.get("caption")
+        caption = cap_obj.get("text", "") if isinstance(cap_obj, dict) else (cap_obj or "")
+        music_dict = extract_ig_music_info(inner)
+
+        carousel = inner.get("carousel_media") or []
+        if carousel:
+            items = []
+            for cm in carousel:
+                vvers = cm.get("video_versions")
+                if vvers and isinstance(vvers, list):
+                    best_v = max(vvers, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+                    if best_v.get("url"):
+                        items.append({"url": best_v["url"], "kind": "video"})
+                        continue
+                img_cands = ((cm.get("image_versions2") or {}).get("candidates")) or []
+                best_u, _, _ = _pick_best_ig_candidate_url(img_cands)
+                if best_u:
+                    items.append({"url": best_u, "kind": "photo"})
+            if items:
+                log.info("Instagram Polaris web parsed %d carousel items for %s", len(items), shortcode)
+                res = {
+                    "_kind": "album",
+                    "items": items,
+                    "title": caption,
+                    "description": caption,
+                    "uploader": uploader,
+                }
+                res.update(music_dict)
+                return res
+
+        vvers = inner.get("video_versions")
+        if vvers and isinstance(vvers, list):
+            best_v = max(vvers, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+            if best_v.get("url"):
+                img_cands = ((inner.get("image_versions2") or {}).get("candidates")) or []
+                thumb_u, _, _ = _pick_best_ig_candidate_url(img_cands)
+                res = {
+                    "formats": [],
+                    "url": best_v["url"],
+                    "thumbnail": thumb_u or None,
+                    "ext": "mp4",
+                    "filesize": None,
+                    "width": best_v.get("width") or inner.get("original_width"),
+                    "height": best_v.get("height") or inner.get("original_height"),
+                    "title": caption,
+                    "description": caption,
+                    "uploader": uploader,
+                    "_kind": "video",
+                }
+                res.update(music_dict)
+                return res
+
+        img_cands = ((inner.get("image_versions2") or {}).get("candidates")) or []
+        best_u, bw, bh = _pick_best_ig_candidate_url(img_cands)
+        if best_u:
+            w = bw or inner.get("original_width")
+            h = bh or inner.get("original_height")
+            log.info("Instagram Polaris web extracted full-res photo (%sx%s) for %s", w, h, shortcode)
+            res = {
+                "formats": [],
+                "url": best_u,
+                "ext": "webp" if ".webp" in best_u.lower() else "jpg",
+                "filesize": None,
+                "width": w,
+                "height": h,
+                "title": caption,
+                "description": caption,
+                "uploader": uploader,
+                "_kind": "photo",
+            }
+            res.update(music_dict)
+            return res
+    except Exception as e:
+        log.debug("extract_ig_polaris_web failed for %s: %s", shortcode, e)
+    return None
+
+
 def extract_ig_embed(clean_url: str) -> dict | None:
     """Extract complete Instagram carousel/post data from Instagram embed HTML."""
     try:
@@ -1385,6 +1720,34 @@ def extract_ig_embed(clean_url: str) -> dict | None:
                 "description": "",
                 "uploader": "",
             }
+
+        # 3. DOM fallback (when Instagram sets contextJSON:null on embed page)
+        soup_emb = BeautifulSoup(html_text, "html.parser")
+        emb_img = soup_emb.find("img", class_="EmbeddedMediaImage")
+        if emb_img and emb_img.get("src"):
+            img_u = html.unescape(emb_img["src"]).replace("&amp;", "&")
+            emb_cap = ""
+            cap_div = soup_emb.find("div", class_="Caption")
+            if cap_div:
+                emb_cap = cap_div.get_text(" ", strip=True)
+            emb_user = ""
+            user_a = soup_emb.find("a", class_="UsernameText") or soup_emb.find("span", class_="UsernameText")
+            if user_a:
+                emb_user = f"@{user_a.get_text(strip=True).lstrip('@')}"
+            elif emb_img.get("alt"):
+                m_alt_u = re.search(r"@([\w.]+)", emb_img["alt"])
+                if m_alt_u:
+                    emb_user = f"@{m_alt_u.group(1)}"
+            log.info("Instagram embed DOM fallback parsed EmbeddedMediaImage for %s", shortcode)
+            return {
+                "_kind": "photo",
+                "url": img_u,
+                "ext": "webp" if ".webp" in img_u.lower() else "jpg",
+                "filesize": None,
+                "title": emb_cap,
+                "description": emb_cap,
+                "uploader": emb_user,
+            }
     except Exception as e:
         log.warning("extract_ig_embed failed for %s: %s", clean_url, e)
 
@@ -1430,6 +1793,7 @@ def extract_ig_graphql(shortcode: str) -> dict | None:
         caption_edges = media.get("edge_media_to_caption", {}).get("edges", [])
         caption = caption_edges[0].get("node", {}).get("text", "") if caption_edges else ""
 
+        music_dict = extract_ig_music_info(media)
         children = media.get("edge_sidecar_to_children", {}).get("edges", [])
         if children:
             items = []
@@ -1441,19 +1805,21 @@ def extract_ig_graphql(shortcode: str) -> dict | None:
                     items.append({"url": u, "kind": "video" if is_vid else "photo"})
             if items:
                 log.info("Instagram GraphQL parsed %d carousel items for %s", len(items), shortcode)
-                return {
+                res = {
                     "_kind": "album",
                     "items": items,
                     "title": caption,
                     "description": caption,
                     "uploader": f"@{uploader}" if uploader else "",
                 }
+                res.update(music_dict)
+                return res
         else:
             is_vid = media.get("is_video", False)
             u = media.get("video_url") if is_vid else media.get("display_url")
             if u:
                 log.info("Instagram GraphQL parsed single %s for %s", "video" if is_vid else "photo", shortcode)
-                return {
+                res = {
                     "_kind": "video" if is_vid else "photo",
                     "url": u,
                     "ext": "mp4" if is_vid else "jpg",
@@ -1462,6 +1828,8 @@ def extract_ig_graphql(shortcode: str) -> dict | None:
                     "description": caption,
                     "uploader": f"@{uploader}" if uploader else "",
                 }
+                res.update(music_dict)
+                return res
     except Exception as e:
         log.debug("Instagram GraphQL query exception for %s: %s", shortcode, e)
     return None
@@ -1571,28 +1939,41 @@ def extract_instagram(url: str) -> dict | None:
     m_sc = re.search(r"/(?:p|reel)/([A-Za-z0-9_-]+)", clean_url)
     shortcode = m_sc.group(1) if m_sc else None
 
-    # 1. Prioritize yt-dlp for Reels or when authenticated cookies are active (Full 1080p pristine quality for video)
-    if is_reel or (use_auth and is_reel):
+    # 1. Prioritize yt-dlp for Reels (Full 1080p pristine quality for video)
+    if is_reel:
         log.info("Attempting yt-dlp extraction for Instagram (auth=%s, is_reel=%s) for %s", use_auth, is_reel, clean_url)
         ytdlp_res = ytdlp_extract(clean_url, use_cookies=use_auth)
         if ytdlp_res and (ytdlp_res.get("formats") or ytdlp_res.get("url") or ytdlp_res.get("entries")):
             log.info("Instagram extracted via yt-dlp (full 1080p pristine quality)")
             return ytdlp_res
 
-    # 2. Try Instagram Embed JSON (Fast, Public, No Cookies, Full Carousel support)
+    # 2. If authenticated cookies are active, try /api/v1/media/{media_id}/info/ first (full-res + background music metadata)
+    if use_auth and shortcode:
+        media_id = ig_shortcode_to_media_id(shortcode)
+        if media_id:
+            auth_info = extract_ig_media_info_auth(media_id)
+            if auth_info:
+                return auth_info
+
+    # 3. Try Polaris Web SSR JSON (Fast ~1s, Zero Cookies, full original photo resolution)
+    if shortcode:
+        polaris_info = extract_ig_polaris_web(clean_url, shortcode)
+        if polaris_info:
+            return polaris_info
+
+    # 4. Try Instagram Embed JSON (Fast, Public, No Cookies, Full Carousel support)
     embed_info = extract_ig_embed(clean_url)
     if embed_info:
         log.info("Instagram extracted via Public Embed (Zero Cookies)")
         return embed_info
 
-    # 3. Try Instagram GraphQL API (Direct metadata, supports authenticated sessions and carousels)
+    # 5. Try Instagram GraphQL API & gallery-dl (Authenticated sessions and carousels)
     if shortcode and use_auth:
         gql_info = extract_ig_graphql(shortcode)
         if gql_info:
             log.info("Instagram extracted via GraphQL API for %s", shortcode)
             return gql_info
 
-    # 4. Try gallery-dl (Superb for photo & carousel albums with authenticated session)
     if use_auth:
         gdl_res = gallerydl_extract(clean_url, use_cookies=True)
         if gdl_res and (gdl_res.get("_kind") == "album" or gdl_res.get("url") or gdl_res.get("items")):
@@ -1674,6 +2055,45 @@ def is_threads_generic_card(url: str, width: str = "", height: str = "") -> bool
     return False
 
 
+def unwrap_meta_redirect_url(href: str) -> str:
+    """Extract the real destination URL from Meta/Facebook/Threads link-shim redirects (e.g. l.facebook.com/l.php?u=...)."""
+    if not href:
+        return href
+    try:
+        parsed = urlparse(href)
+        host = (parsed.netloc or "").lower()
+        if host in ("l.facebook.com", "lm.facebook.com", "l.threads.net", "l.threads.com", "l.instagram.com"):
+            qs = parse_qs(parsed.query)
+            if "u" in qs and qs["u"]:
+                return unquote(qs["u"][0])
+    except Exception:
+        pass
+    return href
+
+
+def extract_text_preserving_links(container) -> str:
+    """Extract container text while replacing Meta-truncated anchor text (e.g. 'drive.google.com/drive…') with the full unwrapped URL."""
+    if not container:
+        return ""
+    for a in container.find_all("a"):
+        href = (a.get("href") or "").strip()
+        vis = a.get_text().strip()
+        if not href:
+            continue
+        real_url = unwrap_meta_redirect_url(href)
+        is_internal = any(p in real_url.lower() for p in [
+            "threads.net/@", "threads.com/@", "threads.net/search", "threads.com/search",
+            "instagram.com/@", "/tag/",
+        ])
+        if (real_url != href) or (
+            vis.endswith(("…", "..."))
+            and real_url.startswith(("http://", "https://"))
+            and not is_internal
+        ):
+            a.string = real_url
+    return container.get_text("\n").strip()
+
+
 def extract_threads_embed(shortcode: str) -> dict | None:
     """Extract complete Threads carousel/video/post data from Threads public embed HTML."""
     try:
@@ -1703,15 +2123,15 @@ def extract_threads_embed(shortcode: str) -> dict | None:
             if m_user2:
                 uploader = f"@{m_user2.group(1).strip()}"
 
-        # 2. Caption
+        # 2. Caption (preserve full untruncated external URLs behind Meta link-shim redirects)
         caption = ""
         body_span = soup_embed.find("span", class_="BodyTextContainer")
         if body_span:
-            caption = body_span.get_text("\n").strip()
+            caption = extract_text_preserving_links(body_span)
         if not caption:
             text_container = soup_embed.find("span", class_="TextContentContainer")
             if text_container:
-                caption = text_container.get_text("\n").strip()
+                caption = extract_text_preserving_links(text_container)
         if not caption:
             m_cap = re.search(r'<span class="BodyTextContainer"><span>(.*?)</span></span>', embed_html, re.DOTALL)
             if m_cap:
@@ -1906,6 +2326,32 @@ def extract_threads(url: str) -> dict | None:
         if m_user:
             uploader = m_user.group(1)
         caption = og_desc or og_title
+
+        def _expand_truncated_meta_urls(text_val: str) -> str:
+            if not text_val or ("…" not in text_val and "..." not in text_val):
+                return text_val
+            shim_urls = []
+            for raw_shim in re.findall(r'https?://(?:l|lm)\.(?:facebook\.com|threads\.net|threads\.com|instagram\.com)/l\.php\?[^"\'\s<>\\]+', html_text):
+                clean_shim = html.unescape(raw_shim).replace(r'\/', '/').replace(r'\u0026', '&').replace('&amp;', '&')
+                unwrapped = unwrap_meta_redirect_url(clean_shim)
+                if unwrapped and unwrapped != clean_shim:
+                    shim_urls.append(unwrapped)
+            if not shim_urls:
+                return text_val
+            def _rep(match):
+                token = match.group(0)
+                prefix = token.rstrip("….")
+                prefix_no_scheme = re.sub(r'^https?://(?:www\.)?', '', prefix, flags=re.IGNORECASE)
+                for full_u in shim_urls:
+                    full_no_scheme = re.sub(r'^https?://(?:www\.)?', '', full_u, flags=re.IGNORECASE)
+                    if full_u.startswith(prefix) or full_no_scheme.startswith(prefix_no_scheme):
+                        return full_u
+                return token
+            return re.sub(r'(?:https?://)?[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:/[^\s<>"\']*)?(?:…|\.\.\.)', _rep, text_val)
+
+        og_title = _expand_truncated_meta_urls(og_title)
+        og_desc = _expand_truncated_meta_urls(og_desc)
+        caption = _expand_truncated_meta_urls(caption)
 
         # Discard generic cards and avatars
         if og_image and (is_avatar_url(og_image) or is_threads_generic_card(og_image, og_image_w, og_image_h)):
@@ -2103,7 +2549,7 @@ def is_fb_generic_or_error(text: str) -> bool:
 
 
 def extract_facebook(url: str) -> dict | None:
-    """Extract Facebook media (video, reels, photo, album, or text) via yt-dlp & OpenGraph scraper."""
+    """Extract Facebook media (video, reels, photo, album, or text) via yt-dlp, Comet SSR JSON & OpenGraph scraper."""
     clean_url = url.strip()
     is_video_hint = any(k in clean_url.lower() for k in ["/reel/", "/watch", "fb.watch", "/videos/", "/share/v/", "/share/r/", "video.php"])
     tried_ytdlp_urls = set()
@@ -2121,23 +2567,36 @@ def extract_facebook(url: str) -> dict | None:
         except Exception as e:
             log.debug("Facebook initial yt-dlp attempt error: %s", e)
 
-    # 2. Fetch page with Twitterbot headers to get OpenGraph & canonical URL
-    # Note: facebookexternalhit user-agent causes Facebook to strip og:image on its own URLs!
-    # Twitterbot/1.0 headers reliably prompt Facebook to return og:image, og:video, og:title, and og:url.
-    headers = {
-        "User-Agent": "Twitterbot/1.0",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
+    # 2. Fetch page primarily with facebookexternalhit/1.1 (returns full Comet SSR HTML + <script type="application/json"> with full-res photos).
+    # Only fall back to Twitterbot/1.0 if facebookexternalhit fails or returns empty HTML.
     cookies_jar = get_loaded_cookiejar()
-    try:
-        resp = HTTP_SESSION.get(clean_url, headers=headers, cookies=cookies_jar, allow_redirects=True, timeout=EXTRACT_TIMEOUT)
-        if resp.status_code != 200:
-            log.warning("Facebook request returned status %d for %s", resp.status_code, clean_url)
-            return None
-        html_text = resp.text
-    except Exception as e:
-        log.warning("Facebook request failed for %s: %s", clean_url, e)
+    html_text = ""
+    resp = None
+    for ua in [
+        "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+        "Twitterbot/1.0",
+    ]:
+        try:
+            r_try = HTTP_SESSION.get(
+                clean_url,
+                headers={
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+                },
+                cookies=cookies_jar,
+                allow_redirects=True,
+                timeout=EXTRACT_TIMEOUT,
+            )
+            if r_try.status_code == 200 and r_try.text and ("<meta" in r_try.text or "fbcdn.net" in r_try.text):
+                resp = r_try
+                html_text = r_try.text
+                break
+        except Exception as e:
+            log.debug("Facebook request (%s) failed for %s: %s", ua, clean_url, e)
+
+    if not resp or not html_text:
+        log.warning("Facebook request failed for %s", clean_url)
         return None
 
     soup = BeautifulSoup(html_text, "html.parser")
@@ -2183,25 +2642,30 @@ def extract_facebook(url: str) -> dict | None:
     if is_fb_generic_or_error(og_desc):
         og_desc = ""
 
-    uploader = ""
     if og_title:
         og_title = html.unescape(og_title).strip()
+        # Strip trailing " | Facebook" or " - Facebook" returned by facebookexternalhit
+        og_title = re.sub(r"\s*[|\-]\s*Facebook\s*$", "", og_title, flags=re.IGNORECASE).strip()
     if og_desc:
         og_desc = html.unescape(og_desc).strip()
 
+    uploader = ""
     if og_title:
         if og_desc and og_desc in og_title:
             prefix = og_title.replace(og_desc, "").strip().strip("-|•").strip()
             if prefix and len(prefix) < 80 and "\n" not in prefix:
                 uploader = prefix
-        elif " - " in og_title:
-            parts = og_title.split(" - ", 1)
-            if len(parts[0]) < 80 and "\n" not in parts[0]:
-                uploader = parts[0].strip()
+                og_title = og_desc
         elif " | " in og_title:
             parts = og_title.split(" | ", 1)
             if len(parts[0]) < 80 and "\n" not in parts[0]:
                 uploader = parts[0].strip()
+                og_title = parts[1].strip()
+        elif " - " in og_title:
+            parts = og_title.split(" - ", 1)
+            if len(parts[0]) < 80 and "\n" not in parts[0]:
+                uploader = parts[0].strip()
+                og_title = parts[1].strip()
 
     caption = og_desc or og_title
     if is_fb_generic_or_error(caption):
@@ -2243,150 +2707,246 @@ def extract_facebook(url: str) -> dict | None:
                 "_kind": "video",
             }
 
-    # 5. Collect all image tags (OpenGraph, <img> elements, full-resolution script matches, and post embed plugin for albums)
-    image_tags = soup.find_all("meta", property="og:image") or soup.find_all("meta", attrs={"name": "og:image"})
-    if not image_tags:
-        image_tags = soup.find_all("meta", property="og:image:secure_url") or soup.find_all("meta", attrs={"name": "twitter:image"})
-
+    # 5. Collect real post photos:
+    # First inspect structured Comet SSR JSON (<script type="application/json">), then fall back if empty.
     images_by_key = {}  # base_key -> (clean_url, score)
+    card_fallback = None
 
-    def get_image_score(u: str) -> int:
+    def get_image_score(u: str, bonus: int = 0) -> int:
         u_low = u.lower()
+        ctp = re.search(r'[?&]ctp=[sp](\d+)x(\d+)', u_low)
+        if ctp:
+            return bonus + int(ctp.group(1)) * int(ctp.group(2))
         mx = re.search(r'mx(\d+)x(\d+)', u_low)
         if mx:
-            return int(mx.group(1)) * int(mx.group(2))
+            return bonus + int(mx.group(1)) * int(mx.group(2))
         sp = re.search(r'[sp](\d+)x(\d+)', u_low)
         if sp:
-            return int(sp.group(1)) * int(sp.group(2))
+            return bonus + int(sp.group(1)) * int(sp.group(2))
         if "stp=" not in u_low and "ctp=" not in u_low:
-            return 2000000
-        return 100000
+            return bonus + 5000000
+        return bonus + 100000
 
-    def add_image_candidate(u: str, is_primary_og: bool = False):
+    def is_fb_social_card(u_low: str) -> bool:
+        return "_nc_sid=603a64" in u_low or "lookaside.fbsbx.com" in u_low
+
+    def add_image_candidate(u: str, is_primary_og: bool = False, bonus: int = 0):
+        nonlocal card_fallback
         if not u:
             return
         clean = html.unescape(u).replace(r'\/', '/').replace('&amp;', '&').replace(r'\u0026', '&').strip()
         if not clean.startswith("http"):
             return
-        if any(k in clean.lower() for k in ["/rsrc.php", "static.", "favicon", ".webp", "emoji"]):
+        u_low = clean.lower()
+        if any(k in u_low for k in [
+            "/rsrc.php", "static.", "favicon", ".webp", "emoji",
+            "t39.1997-6", "t39.30808-1", "t39.92108-6",
+            "profile_pic", "avatar", "profile_picture", "/identity/",
+        ]):
             return
-        if is_primary_og:
-            if any(k in clean.lower() for k in ["profile_pic", "avatar", "profile_picture", "/identity/", "t39.92108-6"]):
-                return
-        else:
-            if is_avatar_url(clean):
-                return
+        if not is_primary_og and is_avatar_url(clean):
+            return
+        if is_fb_social_card(u_low):
+            # Never mix auto-generated preview cards into real post photos!
+            if not card_fallback:
+                card_fallback = clean
+            return
+
         # Normalize base filename to avoid duplicate URLs of different CDN query strings
-        base_match = re.search(r'(/[^/?#]+\.(?:jpg|jpeg|png))', clean)
+        base_match = re.search(r'(/[^/?#]+\.(?:jpg|jpeg|png))', clean, re.IGNORECASE)
         base_key = base_match.group(1) if base_match else clean.split('?')[0]
-        score = get_image_score(clean)
-        if base_key not in images_by_key:
+        score = get_image_score(clean, bonus=bonus)
+        if base_key not in images_by_key or score > images_by_key[base_key][1]:
             images_by_key[base_key] = (clean, score)
-        else:
-            if score > images_by_key[base_key][1]:
-                images_by_key[base_key] = (clean, score)
 
-    for tag in image_tags:
-        add_image_candidate(tag.get("content"), is_primary_og=True)
+    # 5a. Structured Comet SSR JSON extraction from <script type="application/json">
+    single_media_urls = []
 
-    # Also check <img> tags for post photos
-    for img in soup.find_all("img"):
-        src = img.get("src")
-        if src and "fbcdn.net" in src.lower() and any(k in src for k in ["/t39.", "/t1.", "/t31.", "/v/t"]):
-            add_image_candidate(src)
+    def _walk_fb_json(obj):
+        if isinstance(obj, dict):
+            subatt = obj.get("all_subattachments")
+            if isinstance(subatt, dict) and isinstance(subatt.get("nodes"), list):
+                for node in subatt["nodes"]:
+                    if not isinstance(node, dict):
+                        continue
+                    med = node.get("media") or {}
+                    if not isinstance(med, dict):
+                        continue
+                    if med.get("__typename") == "Photo" or med.get("is_playable") is False:
+                        vi = (med.get("viewer_image") or {}).get("uri")
+                        pi = (med.get("photo_image") or {}).get("uri")
+                        im = (med.get("image") or {}).get("uri")
+                        chosen = vi or pi or im
+                        if chosen:
+                            add_image_candidate(chosen, bonus=10000000 if vi else 5000000)
+            att = obj.get("attachments")
+            if isinstance(att, list):
+                for a_item in att:
+                    if not isinstance(a_item, dict):
+                        continue
+                    styles = a_item.get("styles") or {}
+                    att_inner = styles.get("attachment") or a_item
+                    med = (att_inner.get("media") if isinstance(att_inner, dict) else None) or {}
+                    if isinstance(med, dict) and med.get("__typename") == "Photo":
+                        vi = (med.get("viewer_image") or {}).get("uri")
+                        pi = (med.get("photo_image") or {}).get("uri")
+                        im = (med.get("image") or {}).get("uri")
+                        chosen = vi or pi or im
+                        if chosen:
+                            single_media_urls.append((chosen, 10000000 if vi else 5000000))
+            for v in obj.values():
+                _walk_fb_json(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                _walk_fb_json(v)
 
-    # Scan HTML and script payload for additional full-res photo URLs
-    script_matches = re.findall(
-        r'https:(?:\\/\\/|//)[a-zA-Z0-9.-]+\.fbcdn\.net(?:\\/|/)v(?:\\/|/)t[0-9.]+-6(?:\\/|/)[^"\'\s<>]+\.(?:jpg|jpeg|png)[^"\'\s<>]*',
-        html_text
-    )
-    for sm in script_matches:
-        add_image_candidate(sm)
-
-    # For carousel / album / multi-photo posts:
-    # Facebook's SSR crawler response only includes 1 og:image.
-    # To extract the full photo album, query Facebook's official post embed endpoint.
-    embed_target_urls = []
-
-    m_perma = re.search(r'permalink\.php\?story_fbid=([^"\'&]+)&(?:amp;)?id=(\d+)', html_text)
-    if m_perma:
-        embed_target_urls.append(f"https://www.facebook.com/permalink.php?story_fbid={m_perma.group(1)}&id={m_perma.group(2)}")
-
-    for cand in ([og_url] if og_url else []) + canonical_candidates + [clean_url]:
-        if not cand:
+    for sc_text in re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', html_text, re.DOTALL):
+        if "fbcdn.net" not in sc_text and "all_subattachments" not in sc_text:
             continue
-        cand_clean = cand.split('?')[0].rstrip('/')
-        m_num = re.search(r'facebook\.com/(?:people/[^/]+/)?(\d+)/posts/(?:[^/]+/)?(\d+)', cand_clean)
-        if m_num:
-            embed_target_urls.append(f"https://www.facebook.com/{m_num.group(1)}/posts/{m_num.group(2)}/")
-        m_named = re.search(r'facebook\.com/([^/?#]+)/posts/(?:[^/]+/)?(\d+)', cand_clean)
-        if m_named and m_named.group(1) not in ("share", "people", "watch", "reel"):
-            embed_target_urls.append(f"https://www.facebook.com/{m_named.group(1)}/posts/{m_named.group(2)}/")
-        if "permalink.php" in cand:
-            embed_target_urls.append(cand)
-
-    seen_embeds = set()
-    for et_url in embed_target_urls:
-        if et_url in seen_embeds:
-            continue
-        seen_embeds.add(et_url)
         try:
-            embed_api = f"https://www.facebook.com/plugins/post.php?href={quote(et_url, safe='')}"
-            log.info("Trying Facebook embed plugin for %s", et_url)
-            p_resp = HTTP_SESSION.get(
-                embed_api,
-                headers={
-                    "User-Agent": "Twitterbot/1.0",
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-                },
-                cookies=cookies_jar,
-                timeout=EXTRACT_TIMEOUT,
-            )
-            if p_resp.status_code != 200 or "fbcdn.net" not in p_resp.text:
-                log.info("Twitterbot UA on embed plugin got status %d, trying desktop UA...", p_resp.status_code)
+            parsed_sc = json.loads(sc_text)
+            _walk_fb_json(parsed_sc)
+        except Exception:
+            continue
+
+    if not images_by_key and single_media_urls:
+        for chosen_u, bonus_val in single_media_urls:
+            add_image_candidate(chosen_u, bonus=bonus_val)
+
+    # 5b. If crawler HTML substituted lookaside.fbsbx.com or omitted scontent URLs, fetch resolved permalink via curl_cffi Chrome impersonation
+    if not images_by_key:
+        try:
+            from curl_cffi import requests as creq
+            fb_cookies = None
+            if cookies_jar:
+                cdict = {c.name: c.value for c in cookies_jar if "facebook.com" in (c.domain or "")}
+                if cdict:
+                    fb_cookies = cdict
+            cc_targets = []
+            for cand_u in [getattr(resp, "url", None), og_url]:
+                if cand_u and cand_u not in cc_targets:
+                    cc_targets.append(cand_u)
+            for target_u in cc_targets:
+                r_cc = creq.get(target_u, impersonate="chrome", cookies=fb_cookies, allow_redirects=True, timeout=15)
+                if r_cc.status_code == 200 and "fbcdn.net" in r_cc.text:
+                    single_media_urls = []
+                    for sc_text in re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', r_cc.text, re.DOTALL):
+                        if "fbcdn.net" not in sc_text and "all_subattachments" not in sc_text:
+                            continue
+                        try:
+                            _walk_fb_json(json.loads(sc_text))
+                        except Exception:
+                            continue
+                    if not images_by_key and single_media_urls:
+                        for chosen_u, bonus_val in single_media_urls:
+                            add_image_candidate(chosen_u, bonus=bonus_val)
+                    if images_by_key:
+                        log.info("Facebook Chrome SSR extracted %d unique photo(s) for %s", len(images_by_key), target_u[:80])
+                        break
+        except Exception as e_cc:
+            log.debug("Facebook curl_cffi Chrome SSR fallback error for %s: %s", clean_url, e_cc)
+
+    # Only fall back to generic OpenGraph / <img> / embed plugin if structured Comet JSON returned 0 real photos
+    if not images_by_key:
+        image_tags = soup.find_all("meta", property="og:image") or soup.find_all("meta", attrs={"name": "og:image"})
+        if not image_tags:
+            image_tags = soup.find_all("meta", property="og:image:secure_url") or soup.find_all("meta", attrs={"name": "twitter:image"})
+        for tag in image_tags:
+            add_image_candidate(tag.get("content"), is_primary_og=True)
+
+        # Also check <img> tags for post photos
+        for img in soup.find_all("img"):
+            src = img.get("src")
+            if src and "fbcdn.net" in src.lower() and any(k in src for k in ["/t39.", "/t1.", "/t31.", "/v/t"]):
+                add_image_candidate(src)
+
+        # Scan HTML and script payload for additional full-res photo URLs
+        script_matches = re.findall(
+            r'https:(?:\\/\\/|//)[a-zA-Z0-9.-]+\.fbcdn\.net(?:\\/|/)v(?:\\/|/)t[0-9.]+-6(?:\\/|/)[^"\'\s<>]+\.(?:jpg|jpeg|png)[^"\'\s<>]*',
+            html_text
+        )
+        for sm in script_matches:
+            add_image_candidate(sm)
+
+        # For carousel / album / multi-photo posts when SSR HTML didn't expose JSON:
+        embed_target_urls = []
+        m_perma = re.search(r'permalink\.php\?story_fbid=([^"\'&]+)&(?:amp;)?id=(\d+)', html_text)
+        if m_perma:
+            embed_target_urls.append(f"https://www.facebook.com/permalink.php?story_fbid={m_perma.group(1)}&id={m_perma.group(2)}")
+
+        for cand in ([og_url] if og_url else []) + canonical_candidates + [clean_url]:
+            if not cand:
+                continue
+            cand_clean = cand.split('?')[0].rstrip('/')
+            m_num = re.search(r'facebook\.com/(?:people/[^/]+/)?(\d+)/posts/(?:[^/]+/)?(\d+)', cand_clean)
+            if m_num:
+                embed_target_urls.append(f"https://www.facebook.com/{m_num.group(1)}/posts/{m_num.group(2)}/")
+            m_named = re.search(r'facebook\.com/([^/?#]+)/posts/(?:[^/]+/)?(\d+)', cand_clean)
+            if m_named and m_named.group(1) not in ("share", "people", "watch", "reel"):
+                embed_target_urls.append(f"https://www.facebook.com/{m_named.group(1)}/posts/{m_named.group(2)}/")
+            if "permalink.php" in cand:
+                embed_target_urls.append(cand)
+
+        seen_embeds = set()
+        for et_url in embed_target_urls:
+            if et_url in seen_embeds:
+                continue
+            seen_embeds.add(et_url)
+            try:
+                embed_api = f"https://www.facebook.com/plugins/post.php?href={quote(et_url, safe='')}"
+                log.info("Trying Facebook embed plugin for %s", et_url)
                 p_resp = HTTP_SESSION.get(
                     embed_api,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "User-Agent": "Twitterbot/1.0",
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                         "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
                     },
                     cookies=cookies_jar,
                     timeout=EXTRACT_TIMEOUT,
                 )
-            log.info("Facebook embed plugin response status: %d (length: %d)", p_resp.status_code, len(p_resp.text))
-            if p_resp.status_code == 200 and "fbcdn.net" in p_resp.text:
-                p_text = p_resp.text
-                # 1. Structured JSON-LD ImageObject contentUrl
-                for ld_m in re.finditer(r'"contentUrl"\s*:\s*"([^"]+)"', p_text):
-                    add_image_candidate(ld_m.group(1))
-                # 2. Embed post <img> tags
-                p_soup = BeautifulSoup(p_text, "html.parser")
-                for p_img in p_soup.find_all("img"):
-                    for attr in ["data-src", "src"]:
-                        v = p_img.get(attr)
-                        if v and "fbcdn.net" in v.lower():
-                            add_image_candidate(v)
-                # 3. Direct regex match
-                for sm in re.finditer(r'https:(?:\\/\\/|//)[a-zA-Z0-9.-]+\.fbcdn\.net(?:\\/|/)v(?:\\/|/)t[0-9.]+-6(?:\\/|/)[^"\'\s<>]+\.(?:jpg|jpeg|png)[^"\'\s<>]*', p_text):
-                    add_image_candidate(sm.group(0))
-                # 4. Fill in caption or uploader if missing
-                if not caption:
-                    p_caption = p_soup.find("div", class_="_5pbx") or p_soup.find("div", class_="userContent")
-                    if p_caption:
-                        caption = p_caption.get_text(separator="\n").strip()
-                if not uploader:
-                    p_author = re.search(r'"author"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"', p_text)
-                    if p_author:
-                        uploader = p_author.group(1).strip()
-                log.info("Total unique post photos found so far: %d", len(images_by_key))
-                if len(images_by_key) > 1:
-                    break
-        except Exception as e:
-            log.warning("Facebook post embed extraction attempt failed for %s: %s", et_url, e)
+                if p_resp.status_code != 200 or "fbcdn.net" not in p_resp.text:
+                    log.info("Twitterbot UA on embed plugin got status %d, trying desktop UA...", p_resp.status_code)
+                    p_resp = HTTP_SESSION.get(
+                        embed_api,
+                        headers={
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+                        },
+                        cookies=cookies_jar,
+                        timeout=EXTRACT_TIMEOUT,
+                    )
+                log.info("Facebook embed plugin response status: %d (length: %d)", p_resp.status_code, len(p_resp.text))
+                if p_resp.status_code == 200 and "fbcdn.net" in p_resp.text:
+                    p_text = p_resp.text
+                    for ld_m in re.finditer(r'"contentUrl"\s*:\s*"([^"]+)"', p_text):
+                        add_image_candidate(ld_m.group(1))
+                    p_soup = BeautifulSoup(p_text, "html.parser")
+                    for p_img in p_soup.find_all("img"):
+                        for attr in ["data-src", "src"]:
+                            v = p_img.get(attr)
+                            if v and "fbcdn.net" in v.lower():
+                                add_image_candidate(v)
+                    for sm in re.finditer(r'https:(?:\\/\\/|//)[a-zA-Z0-9.-]+\.fbcdn\.net(?:\\/|/)v(?:\\/|/)t[0-9.]+-6(?:\\/|/)[^"\'\s<>]+\.(?:jpg|jpeg|png)[^"\'\s<>]*', p_text):
+                        add_image_candidate(sm.group(0))
+                    if not caption:
+                        p_caption = p_soup.find("div", class_="_5pbx") or p_soup.find("div", class_="userContent")
+                        if p_caption:
+                            caption = p_caption.get_text(separator="\n").strip()
+                    if not uploader:
+                        p_author = re.search(r'"author"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"', p_text)
+                        if p_author:
+                            uploader = p_author.group(1).strip()
+                    log.info("Total unique post photos found so far: %d", len(images_by_key))
+                    if len(images_by_key) > 1:
+                        break
+            except Exception as e:
+                log.warning("Facebook post embed extraction attempt failed for %s: %s", et_url, e)
 
     image_urls = [val[0] for val in images_by_key.values()]
+    if not image_urls and card_fallback:
+        image_urls = [card_fallback]
 
     if len(image_urls) > 1:
         log.info("Facebook album extracted with %d images for %s", len(image_urls), clean_url)
@@ -2433,7 +2993,6 @@ def extract_facebook(url: str) -> dict | None:
         }
 
     return None
-
 
 def get_best_twitter_image_url(u: str) -> str:
     """Ensure Twitter image URL fetches the 100% original uncompressed resolution (?name=orig)."""
@@ -3468,16 +4027,15 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "btn_help_features":
         text = (
             "ℹ️ **Daftar Fitur & Perintah Bot**:\n\n"
-            "🤖 **Fitur AI & Model Watcher**:\n"
+            "🤖 **Fitur AI Model Watcher**:\n"
             "• `/aimodels` - Daftar rilis model AI terbaru (Gemini, Claude, ChatGPT)\n"
-            "• `/checkai` - Cek update rilis model AI baru saat ini juga\n"
-            "• `/tanya <soal/kode>` - Tanya instan, benerin error Python, rumus, dsb.\n"
-            "• `/riset <topik>` - Riset mendalam (ambil 4 sumber internet & simpulkan).\n\n"
+            "• `/checkai` - Cek update rilis model AI baru saat ini juga\n\n"
             "🚀 **Kirimkan Link Media di Grup**:\n"
-            "• **TikTok**: Video tanpa watermark & Photo Slides.\n"
+            "• **TikTok**: Video tanpa watermark & Photo Slides (+ opsi Video/Musik).\n"
             "• **Reddit**: Video utuh, GIF, gallery, post teks.\n"
-            "• **Instagram**: Video Reels + thumbnail/durasi, single/carousel foto.\n"
-            "• **Threads**: Postingan teks & album foto.\n"
+            "• **Instagram**: Video Reels, single/carousel foto resolusi asli (+ opsi Video/Musik jika berlagu).\n"
+            "• **Facebook**: Video, Reels, foto tunggal, & album foto.\n"
+            "• **Threads**: Postingan teks (link penuh), foto, video, & album.\n"
             "• **X / Twitter**: Postingan video & foto instan.\n\n"
             "⌨️ **Perintah Bot Lainnya**:\n"
             "• `/start` - Menu utama & navigasi\n"
@@ -3532,6 +4090,70 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 except Exception:
                     pass
             asyncio.create_task(_delayed_delete_cancel(query.message))
+        except Exception:
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+
+    elif data.startswith("pv_vid:"):
+        token = data.split(":", 1)[1]
+        session = PENDING_PHOTO_VIDEO_CONVERSIONS.pop(token, None)
+        if not session:
+            try:
+                await query.edit_message_text("⏳ Sesi konfirmasi sudah kedaluwarsa atau sudah diproses.", reply_markup=None)
+            except Exception:
+                pass
+            return
+
+        try:
+            await query.edit_message_text("⏳ Sedang menggabungkan foto & musik menjadi video MP4...", reply_markup=None)
+        except Exception:
+            pass
+
+        asyncio.create_task(
+            execute_photo_music_video(
+                session=session,
+                bot=context.bot,
+                status_msg=query.message,
+            )
+        )
+
+    elif data.startswith("pv_aud:"):
+        token = data.split(":", 1)[1]
+        session = PENDING_PHOTO_VIDEO_CONVERSIONS.pop(token, None)
+        if not session:
+            try:
+                await query.edit_message_text("⏳ Sesi konfirmasi sudah kedaluwarsa atau sudah diproses.", reply_markup=None)
+            except Exception:
+                pass
+            return
+
+        try:
+            await query.edit_message_text("⏳ Sedang menyiapkan audio MP3...", reply_markup=None)
+        except Exception:
+            pass
+
+        asyncio.create_task(
+            execute_photo_music_audio(
+                session=session,
+                bot=context.bot,
+                status_msg=query.message,
+            )
+        )
+
+    elif data.startswith("pv_no:"):
+        token = data.split(":", 1)[1]
+        PENDING_PHOTO_VIDEO_CONVERSIONS.pop(token, None)
+        try:
+            await query.edit_message_text("❌ Dibatalkan.", reply_markup=None)
+            async def _delayed_delete_pv(msg_obj):
+                await asyncio.sleep(5)
+                try:
+                    await msg_obj.delete()
+                except Exception:
+                    pass
+            asyncio.create_task(_delayed_delete_pv(query.message))
         except Exception:
             try:
                 await query.message.delete()
@@ -3668,6 +4290,354 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 PENDING_AUDIO_DOWNLOADS: dict[str, dict] = {}
+PENDING_PHOTO_VIDEO_CONVERSIONS: dict[str, dict] = {}
+
+
+async def prompt_photo_music_conversion(
+    url: str,
+    photo_urls: list[str],
+    info: dict,
+    message,
+    caption: str,
+) -> None:
+    """Send an interactive button prompt below a photo/album when background music audio_url is detected."""
+    audio_url = (info or {}).get("audio_url")
+    if not audio_url or not photo_urls:
+        return
+
+    now = time.time()
+    for k, v in list(PENDING_PHOTO_VIDEO_CONVERSIONS.items()):
+        if now - v.get("created_at", 0) > 300:
+            PENDING_PHOTO_VIDEO_CONVERSIONS.pop(k, None)
+
+    token = secrets.token_hex(6)
+    audio_title = (info.get("audio_title") or "").strip()
+    audio_artist = (info.get("audio_artist") or "").strip()
+    PENDING_PHOTO_VIDEO_CONVERSIONS[token] = {
+        "url": url,
+        "photo_urls": photo_urls[:10],
+        "audio_url": audio_url,
+        "audio_title": audio_title,
+        "audio_artist": audio_artist,
+        "audio_start_ms": int(info.get("audio_start_ms") or 0),
+        "audio_duration_ms": int(info.get("audio_duration_ms") or 0),
+        "chat_id": message.chat.id,
+        "orig_msg_id": message.message_id,
+        "caption": caption,
+        "created_at": now,
+    }
+
+    song_line = ""
+    if audio_title and audio_artist:
+        song_line = f"\n🎼 <i>{html.escape(audio_title)} — {html.escape(audio_artist)}</i>"
+    elif audio_title:
+        song_line = f"\n🎼 <i>{html.escape(audio_title)}</i>"
+    elif audio_artist:
+        song_line = f"\n🎼 <i>{html.escape(audio_artist)}</i>"
+
+    prompt_text = (
+        f"🎵 <b>Postingan ini memiliki musik latar</b>{song_line}\n\n"
+        "Mau download versi <b>Video + Musik (MP4)</b>?"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("🎬 Video + Musik (MP4)", callback_data=f"pv_vid:{token}"),
+            InlineKeyboardButton("🎵 Audio Saja (MP3)", callback_data=f"pv_aud:{token}"),
+        ],
+        [
+            InlineKeyboardButton("❌ Tidak", callback_data=f"pv_no:{token}"),
+        ],
+    ]
+
+    try:
+        target_msg = await message.reply_text(
+            prompt_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        async def _auto_expire_pv(tok: str, msg_obj):
+            await asyncio.sleep(60)
+            if PENDING_PHOTO_VIDEO_CONVERSIONS.pop(tok, None):
+                try:
+                    await msg_obj.delete()
+                except Exception:
+                    pass
+        asyncio.create_task(_auto_expire_pv(token, target_msg))
+    except Exception as e:
+        log.warning("Could not send photo+music prompt for %s: %s", url, e)
+
+
+def _probe_audio_duration(file_path: str) -> float:
+    """Return audio duration in seconds via ffprobe, or 30.0 as safe default."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file_path],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            d = float(res.stdout.strip())
+            if d > 0:
+                return d
+    except Exception:
+        pass
+    return 30.0
+
+
+def _probe_image_dims(file_path: str) -> tuple[int, int]:
+    """Return (width, height) rounded up/down to even integers, defaulting to (1080, 1350)."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", file_path],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode == 0:
+            streams = json.loads(res.stdout).get("streams") or []
+            if streams:
+                w = int(streams[0].get("width") or 1080)
+                h = int(streams[0].get("height") or 1350)
+                w = max(2, w - (w % 2))
+                h = max(2, h - (h % 2))
+                return w, h
+    except Exception:
+        pass
+    return 1080, 1350
+
+
+async def execute_photo_music_video(session: dict, bot, status_msg=None):
+    """Render photo(s) + background music into a Telegram/WhatsApp-ready H.264/AAC MP4."""
+    url = session["url"]
+    photo_urls = session.get("photo_urls") or []
+    audio_url = session.get("audio_url") or ""
+    audio_start_ms = int(session.get("audio_start_ms") or 0)
+    audio_duration_ms = int(session.get("audio_duration_ms") or 0)
+    chat_id = session["chat_id"]
+    orig_msg_id = session.get("orig_msg_id")
+    caption = session.get("caption") or ""
+
+    work_dir = os.path.join(get_fast_temp_dir(), f"pv_{int(time.time() * 1000)}_{secrets.token_hex(3)}")
+    os.makedirs(work_dir, exist_ok=True)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    try:
+        audio_raw = os.path.join(work_dir, "audio_raw")
+        r_aud = await asyncio.to_thread(HTTP_SESSION.get, audio_url, headers=headers, timeout=30)
+        if r_aud.status_code != 200 or not r_aud.content:
+            raise RuntimeError(f"Audio fetch failed ({r_aud.status_code})")
+        with open(audio_raw, "wb") as af:
+            af.write(r_aud.content)
+
+        img_paths = []
+        for idx, p_url in enumerate(photo_urls[:10]):
+            r_img = await asyncio.to_thread(HTTP_SESSION.get, p_url, headers=headers, timeout=25)
+            if r_img.status_code != 200 or not r_img.content:
+                continue
+            raw_p = os.path.join(work_dir, f"raw_{idx}")
+            png_p = os.path.join(work_dir, f"img_{idx}.png")
+            with open(raw_p, "wb") as pf:
+                pf.write(r_img.content)
+            # Normalize any image format (including Instagram .webp) cleanly to PNG for ffmpeg
+            conv = await asyncio.to_thread(
+                subprocess.run,
+                ["ffmpeg", "-y", "-i", raw_p, "-frames:v", "1", png_p],
+                capture_output=True, text=True, timeout=20,
+            )
+            if conv.returncode == 0 and os.path.exists(png_p) and os.path.getsize(png_p) > 0:
+                img_paths.append(png_p)
+
+        if not img_paths:
+            raise RuntimeError("No photos downloaded")
+
+        total_audio_dur = await asyncio.to_thread(_probe_audio_duration, audio_raw)
+        start_sec = max(0.0, audio_start_ms / 1000.0)
+        avail_after_start = max(5.0, total_audio_dur - start_sec) if total_audio_dur > start_sec else total_audio_dur
+        if audio_duration_ms > 0:
+            clip_dur = min(avail_after_start, max(5.0, audio_duration_ms / 1000.0))
+        else:
+            clip_dur = min(avail_after_start, 60.0)
+
+        out_mp4 = os.path.join(work_dir, "out.mp4")
+
+        if len(img_paths) == 1:
+            cmd = ["ffmpeg", "-y", "-loop", "1", "-framerate", "15", "-i", img_paths[0]]
+            if start_sec > 0:
+                cmd.extend(["-ss", f"{start_sec:.2f}"])
+            cmd.extend([
+                "-i", audio_raw,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", "20",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+                "-t", f"{clip_dur:.2f}",
+                "-shortest", "-movflags", "+faststart",
+                out_mp4,
+            ])
+        else:
+            cw, ch = await asyncio.to_thread(_probe_image_dims, img_paths[0])
+            per_img = max(2.0, clip_dur / len(img_paths))
+            actual_clip_dur = max(clip_dur, per_img * len(img_paths)) if clip_dur < per_img * len(img_paths) else clip_dur
+            actual_clip_dur = min(actual_clip_dur, avail_after_start, 60.0)
+            list_path = os.path.join(work_dir, "slides.txt")
+            with open(list_path, "w", encoding="utf-8") as lf:
+                for p in img_paths:
+                    safe_p = p.replace("'", "'\\''")
+                    lf.write(f"file '{safe_p}'\n")
+                    lf.write(f"duration {per_img:.3f}\n")
+                safe_last = img_paths[-1].replace("'", "'\\''")
+                lf.write(f"file '{safe_last}'\n")
+
+            cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path]
+            if start_sec > 0:
+                cmd.extend(["-ss", f"{start_sec:.2f}"])
+            vf = f"fps=24,scale={cw}:{ch}:force_original_aspect_ratio=decrease,pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p"
+            cmd.extend([
+                "-i", audio_raw,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-vf", vf,
+                "-c:a", "aac", "-b:a", "192k",
+                "-t", f"{actual_clip_dur:.2f}",
+                "-shortest", "-movflags", "+faststart",
+                out_mp4,
+            ])
+
+        proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0 or not os.path.exists(out_mp4) or os.path.getsize(out_mp4) == 0:
+            raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()[-250:]}")
+
+        if os.path.getsize(out_mp4) > 50 * 1024 * 1024:
+            if status_msg:
+                await status_msg.edit_text("⚠️ Hasil video melebihi batas 50 MB Telegram.")
+            return
+
+        w, h, dur, thumb_bytes = await asyncio.to_thread(extract_video_meta_and_thumb_file, out_mp4)
+        thumb_file = io.BytesIO(thumb_bytes) if thumb_bytes else None
+        if thumb_file:
+            thumb_file.name = "thumb.jpg"
+
+        with open(out_mp4, "rb") as vf:
+            try:
+                await bot.send_video(
+                    chat_id=chat_id,
+                    video=vf,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    width=w,
+                    height=h,
+                    duration=dur,
+                    thumbnail=thumb_file,
+                    supports_streaming=True,
+                    reply_to_message_id=orig_msg_id,
+                    read_timeout=180.0,
+                    write_timeout=180.0,
+                )
+            except Exception:
+                vf.seek(0)
+                if thumb_file:
+                    thumb_file.seek(0)
+                await bot.send_video(
+                    chat_id=chat_id,
+                    video=vf,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    width=w,
+                    height=h,
+                    duration=dur,
+                    thumbnail=thumb_file,
+                    supports_streaming=True,
+                    read_timeout=180.0,
+                    write_timeout=180.0,
+                )
+
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+    except Exception as exc:
+        log.error("execute_photo_music_video failed for %s: %s", url, exc)
+        if status_msg:
+            try:
+                await status_msg.edit_text("⚠️ Maaf, gagal menggabungkan foto & musik menjadi video MP4.")
+            except Exception:
+                pass
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def execute_photo_music_audio(session: dict, bot, status_msg=None):
+    """Download background music and send as MP3 audio to chat."""
+    url = session["url"]
+    audio_url = session.get("audio_url") or ""
+    audio_title = session.get("audio_title") or "Audio Track"
+    audio_artist = session.get("audio_artist") or ""
+    chat_id = session["chat_id"]
+    orig_msg_id = session.get("orig_msg_id")
+    caption = session.get("caption") or ""
+
+    work_dir = os.path.join(get_fast_temp_dir(), f"pva_{int(time.time() * 1000)}_{secrets.token_hex(3)}")
+    os.makedirs(work_dir, exist_ok=True)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    try:
+        audio_raw = os.path.join(work_dir, "audio_raw")
+        out_mp3 = os.path.join(work_dir, "audio.mp3")
+        r_aud = await asyncio.to_thread(HTTP_SESSION.get, audio_url, headers=headers, timeout=30)
+        if r_aud.status_code != 200 or not r_aud.content:
+            raise RuntimeError(f"Audio fetch failed ({r_aud.status_code})")
+        with open(audio_raw, "wb") as af:
+            af.write(r_aud.content)
+
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            ["ffmpeg", "-y", "-i", audio_raw, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", out_mp3],
+            capture_output=True, text=True, timeout=60,
+        )
+        if proc.returncode != 0 or not os.path.exists(out_mp3) or os.path.getsize(out_mp3) == 0:
+            raise RuntimeError(f"ffmpeg mp3 failed: {proc.stderr.strip()[-200:]}")
+
+        dur = int(await asyncio.to_thread(_probe_audio_duration, out_mp3))
+        with open(out_mp3, "rb") as af:
+            try:
+                await bot.send_audio(
+                    chat_id=chat_id,
+                    audio=af,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    duration=dur,
+                    title=audio_title,
+                    performer=audio_artist,
+                    reply_to_message_id=orig_msg_id,
+                    read_timeout=180.0,
+                    write_timeout=180.0,
+                )
+            except Exception:
+                af.seek(0)
+                await bot.send_audio(
+                    chat_id=chat_id,
+                    audio=af,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    duration=dur,
+                    title=audio_title,
+                    performer=audio_artist,
+                    read_timeout=180.0,
+                    write_timeout=180.0,
+                )
+
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+    except Exception as exc:
+        log.error("execute_photo_music_audio failed for %s: %s", url, exc)
+        if status_msg:
+            try:
+                await status_msg.edit_text("⚠️ Maaf, gagal mengunduh audio MP3.")
+            except Exception:
+                pass
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 async def prompt_large_video_audio_fallback(
@@ -4350,6 +5320,11 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                     "title": info.get("title"),
                     "description": info.get("description"),
                     "uploader": info.get("uploader"),
+                    "audio_url": info.get("audio_url"),
+                    "audio_title": info.get("audio_title"),
+                    "audio_artist": info.get("audio_artist"),
+                    "audio_start_ms": info.get("audio_start_ms"),
+                    "audio_duration_ms": info.get("audio_duration_ms"),
                 }
             else:
                 log.info("Sending album with %d media items for %s", len(items), url)
@@ -4386,6 +5361,10 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                             await status_msg.delete()
                         except Exception:
                             pass
+                    if info.get("audio_url"):
+                        photo_urls = [it["url"] for it in items[:10] if it.get("kind") == "photo"]
+                        if photo_urls:
+                            await prompt_photo_music_conversion(url, photo_urls, info, message, caption)
                 except Exception as e:
                     log.warning("reply_media_group with relay URLs failed for %s: %s (attempting buffer upload fallback)", url, e)
                     try:
@@ -4428,6 +5407,10 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                                     await status_msg.delete()
                                 except Exception:
                                     pass
+                            if info.get("audio_url"):
+                                photo_urls = [it["url"] for it in items[:10] if it.get("kind") == "photo"]
+                                if photo_urls:
+                                    await prompt_photo_music_conversion(url, photo_urls, info, message, caption)
                             return
                     except Exception as e2:
                         log.error("Album buffer upload fallback failed for %s: %s", url, e2)
@@ -4676,6 +5659,18 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                         file_id = sent.animation.file_id if sent.animation else (sent.document.file_id if sent.document else "")
                         uploaded = True
                     else:
+                        if r.content[:4] == b"RIFF" and r.content[8:12] == b"WEBP":
+                            try:
+                                conv = await asyncio.to_thread(
+                                    subprocess.run,
+                                    ["ffmpeg", "-y", "-f", "webp", "-i", "pipe:0", "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+                                    input=r.content, capture_output=True, timeout=15,
+                                )
+                                if conv.returncode == 0 and conv.stdout:
+                                    buf = io.BytesIO(conv.stdout)
+                                    buf.name = "media.jpg"
+                            except Exception:
+                                pass
                         sent = await message.reply_photo(
                             photo=buf,
                             caption=caption,
@@ -4711,6 +5706,8 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
         if file_id:
             cache_set(url, kind, file_id, caption)
             log.info("Successfully sent and cached media for %s (file_id=%s)", url, file_id)
+            if kind == "photo" and info.get("audio_url"):
+                await prompt_photo_music_conversion(url, [direct["url"]], info, message, caption)
 
     except Exception as exc:
         log.error("Unexpected error in process_link: %s", exc)
