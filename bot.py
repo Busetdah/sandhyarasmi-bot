@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -127,6 +127,7 @@ MAX_CONCURRENT_EXTRACTS = int(os.environ.get("MAX_CONCURRENT_EXTRACTS", 5))
 PROCESS_LOCK = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTS)
 BACKGROUND_TASKS: set[asyncio.Task] = set()
 TIKWM_DOWN_UNTIL: float = 0.0
+TIKWM_CONSECUTIVE_FAILS: int = 0
 USER_LAST_SEEN: dict[int, float] = {}
 
 # High-performance HTTP Session with Keep-Alive connection pooling
@@ -890,8 +891,6 @@ def extract_tiktok(url: str) -> dict | None:
                 clean_loc = re.sub(r"\?.*$", "", loc)
                 if clean_loc not in urls_to_try:
                     urls_to_try.append(clean_loc)
-                if loc not in urls_to_try:
-                    urls_to_try.append(loc)
                 log.info("Resolved TikTok shortlink via 301 Location: %s -> %s", url, loc)
         except Exception as e:
             log.debug("TikTok shortlink redirect error for %s: %s", url, e)
@@ -1005,65 +1004,79 @@ def extract_tiktok(url: str) -> dict | None:
             }
         return None
 
-    global TIKWM_DOWN_UNTIL
+    global TIKWM_DOWN_UNTIL, TIKWM_CONSECUTIVE_FAILS
     now = time.time()
     tikwm_down = now < TIKWM_DOWN_UNTIL
+    break_tikwm = False
     if tikwm_down:
-        log.info("TikWM in cooldown (%.1fs remaining due to Cloudflare block), bypassing directly to yt-dlp.", TIKWM_DOWN_UNTIL - now)
+        log.info("TikWM in cooldown (%.1fs remaining), bypassing directly to yt-dlp.", TIKWM_DOWN_UNTIL - now)
     else:
         for cand_u in urls_to_try:
-            if tikwm_down:
+            if tikwm_down or break_tikwm:
                 break
             for ep in endpoints:
-                # 1. Try POST with hd=1 first
+                got_explicit_tikwm_err = False
+                # 1. Try POST with hd=1 first (TikWM responds in ~3.0-3.7s from Radxa)
                 try:
                     log.info("Querying TikTok via TikWM (%s) for %s", ep, cand_u)
-                    resp = HTTP_SESSION.post(ep, data={"url": cand_u, "hd": "1"}, timeout=2.5)
+                    resp = HTTP_SESSION.post(ep, data={"url": cand_u, "hd": "1"}, timeout=6.0)
                     if resp.status_code == 200:
                         res_json = resp.json()
                         if res_json.get("code") == 0:
                             res = _parse_tikwm_data(res_json.get("data", {}), ep)
                             if res:
                                 TIKWM_DOWN_UNTIL = 0.0
+                                TIKWM_CONSECUTIVE_FAILS = 0
                                 return res
                         else:
+                            got_explicit_tikwm_err = True
                             log.warning("TikWM (%s) returned code %s (msg: %s) for %s", ep, res_json.get("code"), res_json.get("msg"), cand_u)
                     elif resp.status_code == 429:
-                        log.warning("TikWM (%s) HTTP 429 Too Many Requests, entering 5m cooldown...", ep)
+                        log.warning("TikWM (%s) HTTP 429 Too Many Requests, entering 90s cooldown...", ep)
                         tikwm_down = True
-                        TIKWM_DOWN_UNTIL = time.time() + 300
+                        TIKWM_DOWN_UNTIL = time.time() + 90
                         break
                     elif resp.status_code in (403, 503):
-                        log.warning("TikWM (%s) HTTP %s (Cloudflare/blocked), entering 5m cooldown...", ep, resp.status_code)
+                        log.warning("TikWM (%s) HTTP %s (Cloudflare/blocked), entering 90s cooldown...", ep, resp.status_code)
                         tikwm_down = True
-                        TIKWM_DOWN_UNTIL = time.time() + 300
+                        TIKWM_DOWN_UNTIL = time.time() + 90
                         break
                 except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e_net:
-                    log.warning("TikWM (%s) network timeout/error (%s), entering 5m cooldown...", ep, e_net)
-                    tikwm_down = True
-                    TIKWM_DOWN_UNTIL = time.time() + 300
+                    TIKWM_CONSECUTIVE_FAILS += 1
+                    break_tikwm = True
+                    if TIKWM_CONSECUTIVE_FAILS >= 2:
+                        tikwm_down = True
+                        TIKWM_DOWN_UNTIL = time.time() + 60
+                        log.warning("TikWM (%s) network timeout/error x%d (%s), entering 60s cooldown...", ep, TIKWM_CONSECUTIVE_FAILS, e_net)
+                    else:
+                        log.warning("TikWM (%s) network timeout/error (%s), falling back to yt-dlp for this link...", ep, e_net)
                     break
                 except Exception as e:
                     log.debug("TikWM POST (%s) error for %s: %s", ep, cand_u, e)
 
-                # 2. Try GET fallback if POST returned error and TikWM is not down
-                if not tikwm_down:
+                # 2. Try GET fallback only if POST did not return an explicit TikWM JSON error code
+                if not tikwm_down and not break_tikwm and not got_explicit_tikwm_err:
                     try:
-                        resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_u)}&hd=1", timeout=2.5)
+                        resp = HTTP_SESSION.get(f"{ep}?url={quote(cand_u)}&hd=1", timeout=5.0)
                         if resp.status_code == 200:
                             res_json = resp.json()
                             if res_json.get("code") == 0:
                                 res = _parse_tikwm_data(res_json.get("data", {}), ep)
                                 if res:
                                     TIKWM_DOWN_UNTIL = 0.0
+                                    TIKWM_CONSECUTIVE_FAILS = 0
                                     return res
                         elif resp.status_code in (403, 429, 503):
                             tikwm_down = True
-                            TIKWM_DOWN_UNTIL = time.time() + 300
+                            TIKWM_DOWN_UNTIL = time.time() + 90
                             break
-                    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-                        tikwm_down = True
-                        TIKWM_DOWN_UNTIL = time.time() + 300
+                    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e_net:
+                        TIKWM_CONSECUTIVE_FAILS += 1
+                        break_tikwm = True
+                        if TIKWM_CONSECUTIVE_FAILS >= 2:
+                            tikwm_down = True
+                            TIKWM_DOWN_UNTIL = time.time() + 60
+                            log.warning("TikWM GET (%s) network timeout/error x%d (%s), entering 60s cooldown...", ep, TIKWM_CONSECUTIVE_FAILS, e_net)
                         break
                     except Exception as e_get:
                         log.debug("TikWM GET (%s) fallback error for %s: %s", ep, cand_u, e_get)
@@ -2274,6 +2287,23 @@ def extract_threads(url: str) -> dict | None:
 
         if not shortcode or "/share/" in url:
             try:
+                r_loc = HTTP_SESSION.get(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    allow_redirects=False,
+                    timeout=8,
+                )
+                loc = r_loc.headers.get("Location") or r_loc.headers.get("location")
+                if loc:
+                    target_url = urljoin(url, loc)
+                    m_sc_loc = re.search(r"/(?:post|t)/([A-Za-z0-9_-]+)", target_url)
+                    if m_sc_loc:
+                        shortcode = m_sc_loc.group(1)
+            except Exception as e:
+                log.debug("Threads fast Location redirect error: %s", e)
+
+        if not shortcode:
+            try:
                 r_head = HTTP_SESSION.get(
                     url,
                     headers={"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"},
@@ -2586,33 +2616,55 @@ def extract_facebook(url: str) -> dict | None:
         except Exception as e:
             log.debug("Facebook initial yt-dlp attempt error: %s", e)
 
-    # 2. Fetch page primarily with facebookexternalhit/1.1 (returns full Comet SSR HTML + <script type="application/json"> with full-res photos).
-    # Only fall back to Twitterbot/1.0 if facebookexternalhit fails or returns empty HTML.
+    # 2. Fetch page primarily with curl_cffi Chrome impersonation (single fetch with full Comet SSR JSON + clean scontent URLs).
+    # Fall back to facebookexternalhit/1.1 or Twitterbot/1.0 if curl_cffi fails or returns unusable HTML.
     cookies_jar = get_loaded_cookiejar()
     html_text = ""
     resp = None
-    for ua in [
-        "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-        "Twitterbot/1.0",
-    ]:
-        try:
-            r_try = HTTP_SESSION.get(
-                clean_url,
-                headers={
-                    "User-Agent": ua,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-                },
-                cookies=cookies_jar,
-                allow_redirects=True,
-                timeout=EXTRACT_TIMEOUT,
-            )
-            if r_try.status_code == 200 and r_try.text and ("<meta" in r_try.text or "fbcdn.net" in r_try.text):
-                resp = r_try
-                html_text = r_try.text
-                break
-        except Exception as e:
-            log.debug("Facebook request (%s) failed for %s: %s", ua, clean_url, e)
+    used_curl_cffi = False
+    try:
+        fb_cookies = None
+        if cookies_jar:
+            cdict = {c.name: c.value for c in cookies_jar if "facebook.com" in (c.domain or "")}
+            if cdict:
+                fb_cookies = cdict
+        if fb_cookies:
+            from curl_cffi import requests as creq
+            cc_sess = creq.Session(impersonate="chrome")
+        else:
+            cc_sess = get_curl_session()
+        cc_timeout = min(15, EXTRACT_TIMEOUT)
+        r_cc = cc_sess.get(clean_url, cookies=fb_cookies, allow_redirects=True, timeout=cc_timeout) if fb_cookies else cc_sess.get(clean_url, allow_redirects=True, timeout=cc_timeout)
+        if r_cc.status_code == 200 and r_cc.text and ("<meta" in r_cc.text or "fbcdn.net" in r_cc.text):
+            resp = r_cc
+            html_text = r_cc.text
+            used_curl_cffi = True
+    except Exception as e_cc:
+        log.debug("Facebook primary curl_cffi request failed for %s: %s", clean_url, e_cc)
+
+    if not html_text:
+        for ua in [
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Twitterbot/1.0",
+        ]:
+            try:
+                r_try = HTTP_SESSION.get(
+                    clean_url,
+                    headers={
+                        "User-Agent": ua,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+                    },
+                    cookies=cookies_jar,
+                    allow_redirects=True,
+                    timeout=EXTRACT_TIMEOUT,
+                )
+                if r_try.status_code == 200 and r_try.text and ("<meta" in r_try.text or "fbcdn.net" in r_try.text):
+                    resp = r_try
+                    html_text = r_try.text
+                    break
+            except Exception as e:
+                log.debug("Facebook request (%s) failed for %s: %s", ua, clean_url, e)
 
     if not resp or not html_text:
         log.warning("Facebook request failed for %s", clean_url)
@@ -2629,12 +2681,13 @@ def extract_facebook(url: str) -> dict | None:
     og_url = meta("og:url")
     if og_url:
         canonical_candidates.append(og_url)
-    if hasattr(resp, "history") and resp.history:
-        for hist in resp.history:
+    resp_history = getattr(resp, "history", None)
+    if resp_history:
+        for hist in resp_history:
             loc = hist.headers.get("Location")
             if loc and loc not in canonical_candidates:
                 canonical_candidates.append(loc)
-    if resp.url and resp.url not in canonical_candidates:
+    if getattr(resp, "url", None) and resp.url not in canonical_candidates:
         canonical_candidates.append(resp.url)
 
     # Check canonical candidates for video / reel hints (e.g. facebook.com/share link resolving to /reel/)
@@ -2833,7 +2886,7 @@ def extract_facebook(url: str) -> dict | None:
             add_image_candidate(chosen_u, bonus=bonus_val)
 
     # 5b. If crawler HTML substituted lookaside.fbsbx.com or omitted scontent URLs, fetch resolved permalink via curl_cffi Chrome impersonation
-    if not images_by_key:
+    if not images_by_key and not used_curl_cffi:
         try:
             fb_cookies = None
             if cookies_jar:
@@ -4891,10 +4944,12 @@ async def download_and_send_via_ytdlp(
 ) -> bool:
     """Download video/audio directly using yt-dlp with best quality under 50MB and upload to Telegram."""
     if status_msg:
-        try:
-            await status_msg.edit_text("⏳ Sedang mengunduh media...")
-        except Exception:
-            pass
+        async def _edit_dl_status():
+            try:
+                await status_msg.edit_text("⏳ Sedang mengunduh media...")
+            except Exception:
+                pass
+        asyncio.create_task(_edit_dl_status())
 
     # Clean playlist / radio parameters from YouTube URL if any
     is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
@@ -5202,23 +5257,38 @@ async def download_and_send_via_ytdlp(
 async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
     log.info("Processing link: %s", url)
 
-    # Send status message first for immediate visual response (with fast timeout + retry for stale idle NAT sockets)
-    status_msg = None
-    for attempt in range(2):
+    # Fast-path cache hit: skip sending/deleting status placeholder completely (~1.4s faster)
+    cached = cache_get(url)
+    if cached:
+        log.info("Cache hit (fast path) for %s", url)
+        await resend_cached(cached, message, url, None)
+        return
+
+    # Send status message concurrently with extraction so ~700ms Telegram RTT does not delay extract_info()
+    async def _send_status_msg():
+        for attempt in range(2):
+            try:
+                return await message.reply_text(
+                    "⏳ Sedang memproses media...",
+                    connect_timeout=4.0,
+                    read_timeout=6.0,
+                    write_timeout=6.0,
+                )
+            except Exception as e:
+                if attempt == 0:
+                    log.info("Status message attempt 1 failed (%s), retrying immediately...", e)
+                    await asyncio.sleep(0.2)
+                else:
+                    log.warning("Could not send status message after retry: %s", e)
+        return None
+
+    status_task = asyncio.create_task(_send_status_msg())
+
+    async def _await_status_task():
         try:
-            status_msg = await message.reply_text(
-                "⏳ Sedang memproses media...",
-                connect_timeout=4.0,
-                read_timeout=6.0,
-                write_timeout=6.0,
-            )
-            break
-        except Exception as e:
-            if attempt == 0:
-                log.info("Status message attempt 1 failed (%s), retrying immediately...", e)
-                await asyncio.sleep(0.2)
-            else:
-                log.warning("Could not send status message after retry: %s", e)
+            return await asyncio.wait_for(asyncio.shield(status_task), timeout=2.0)
+        except Exception:
+            return None
 
     # Trigger native Telegram chat action in background task so network latency does not block status message
     try:
@@ -5229,11 +5299,12 @@ async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
     try:
         # Hard watchdog timeout: max 85 seconds per link to prevent hung/stuck state
         await asyncio.wait_for(
-            _process_link_internal(url, message, context, status_msg),
+            _process_link_internal(url, message, context, status_task=status_task),
             timeout=85.0
         )
     except asyncio.TimeoutError:
         log.warning("process_link watchdog timed out after 85s for %s", url)
+        status_msg = await _await_status_task()
         if status_msg:
             try:
                 await status_msg.edit_text(f"⚠️ Waktu pemrosesan habis (server sumber lambat/timeout). Link asli: {url}")
@@ -5241,6 +5312,7 @@ async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
                 pass
     except Exception as exc:
         log.error("Unexpected error in process_link: %s", exc)
+        status_msg = await _await_status_task()
         if status_msg:
             try:
                 await status_msg.delete()
@@ -5248,24 +5320,30 @@ async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
 
-async def _process_link_internal(url: str, message, context: ContextTypes.DEFAULT_TYPE, status_msg=None):
-    try:
-        cached = cache_get(url)
-        if cached:
-            log.info("Cache hit for %s", url)
-            await resend_cached(cached, message, url, status_msg)
-            return
+async def _process_link_internal(url: str, message, context: ContextTypes.DEFAULT_TYPE, status_msg=None, status_task=None):
+    async def _resolve_status():
+        nonlocal status_msg
+        if status_msg is None and status_task is not None:
+            try:
+                status_msg = await status_task
+            except Exception:
+                status_msg = None
+        return status_msg
 
+    try:
         async with PROCESS_LOCK:
             cached = cache_get(url)
             if cached:
                 log.info("Cache hit after lock for %s", url)
+                await _resolve_status()
                 await resend_cached(cached, message, url, status_msg)
                 return
 
             info = await asyncio.to_thread(extract_info, url)
             if COURTESY_DELAY > 0:
                 await asyncio.sleep(COURTESY_DELAY)
+
+        await _resolve_status()
 
         if info is None:
             log.warning("No extractor worked for %s", url)
@@ -5404,15 +5482,28 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                 except Exception as e:
                     log.warning("reply_media_group with relay URLs failed for %s: %s (attempting buffer upload fallback)", url, e)
                     try:
-                        buf_media_list = []
-                        for idx, it in enumerate(items[:10]):
-                            c = caption if idx == 0 else None
-                            pm = ParseMode.HTML if (idx == 0 and c) else None
+                        async def _fetch_album_item(idx: int, it: dict):
                             fetch_url = it.get("url")
-                            r = await asyncio.to_thread(HTTP_SESSION.get, fetch_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-                            if r.status_code != 200:
-                                r = await asyncio.to_thread(HTTP_SESSION.get, build_relay_url(fetch_url, it["kind"]), timeout=15)
+                            def _sync_get():
+                                r_item = HTTP_SESSION.get(fetch_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+                                if r_item.status_code != 200:
+                                    r_item = HTTP_SESSION.get(build_relay_url(fetch_url, it["kind"]), timeout=15)
+                                return r_item
+                            r_item = await asyncio.to_thread(_sync_get)
+                            return idx, it, r_item
+
+                        fetched_items = await asyncio.gather(
+                            *[_fetch_album_item(idx, it) for idx, it in enumerate(items[:10])],
+                            return_exceptions=True,
+                        )
+                        buf_media_list = []
+                        for item_res in fetched_items:
+                            if isinstance(item_res, Exception):
+                                continue
+                            idx, it, r = item_res
                             if r.status_code == 200 and r.content:
+                                c = caption if idx == 0 else None
+                                pm = ParseMode.HTML if (idx == 0 and c) else None
                                 buf = io.BytesIO(r.content)
                                 if it["kind"] == "photo":
                                     buf.name = f"photo_{idx}.jpg"
@@ -5754,6 +5845,10 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
 
     except Exception as exc:
         log.error("Unexpected error in process_link: %s", exc)
+        try:
+            await asyncio.wait_for(_resolve_status(), timeout=2.0)
+        except Exception:
+            pass
         if status_msg:
             try:
                 await status_msg.delete()
@@ -5987,7 +6082,7 @@ def main():
         .get_updates_socket_options(tg_socket_options)
         .socket_options(tg_socket_options)
         .get_updates_connect_timeout(10.0)
-        .get_updates_read_timeout(20.0)
+        .get_updates_read_timeout(30.0)
         .get_updates_pool_timeout(15.0)
         .connect_timeout(10.0)
         .read_timeout(60.0)
@@ -6016,8 +6111,8 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback_query, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
-    log.info("Bot starting (long polling with 1.0s interval & MSS 1200)...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, poll_interval=1.0, timeout=10)
+    log.info("Bot starting (long polling with 0.0s interval & MSS 1200)...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, poll_interval=0.0, timeout=20)
 
 
 if __name__ == "__main__":
