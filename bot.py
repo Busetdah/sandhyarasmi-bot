@@ -90,6 +90,7 @@ EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", 30))
 COURTESY_DELAY = float(os.environ.get("COURTESY_DELAY", 0.0))
 RATE_LIMIT_SECONDS = float(os.environ.get("RATE_LIMIT_SECONDS", 2.0))
 AI_CHECK_INTERVAL_SECONDS = int(os.environ.get("AI_CHECK_INTERVAL_SECONDS", 1800))
+AI_NEW_MODEL_MAX_AGE_DAYS = int(os.environ.get("AI_NEW_MODEL_MAX_AGE_DAYS", 7))
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -3856,12 +3857,14 @@ def fetch_ai_models_sync() -> list[dict]:
         results = []
         for m in data:
             mid = m.get("id", "")
-            if mid.endswith(":batch") or mid.endswith(":free"):
+            # Skip OpenRouter routing/tier variants (:free, :batch, :extended, :thinking, :beta, :exacto, :online, :nitro, :floor)
+            if ":" in mid:
                 continue
             for prefix, prov_name in provider_map.items():
                 if mid.startswith(prefix):
                     results.append({
                         "id": mid,
+                        "canonical_slug": m.get("canonical_slug") or "",
                         "provider": prov_name,
                         "name": m.get("name") or mid,
                         "context_length": m.get("context_length"),
@@ -3875,6 +3878,32 @@ def fetch_ai_models_sync() -> list[dict]:
         return []
 
 
+def is_genuinely_new_ai_model(model: dict, now: float, known_ids: set[str]) -> tuple[bool, str]:
+    """Verify that an unseen OpenRouter catalog entry is genuinely newly released, not an old backfill, dated snapshot, or alias."""
+    mid = model.get("id") or ""
+    created_ts = int(model.get("created_timestamp") or 0)
+    if created_ts <= 0:
+        return False, "missing created_timestamp"
+
+    age_days = (now - created_ts) / 86400.0
+    if age_days > AI_NEW_MODEL_MAX_AGE_DAYS:
+        return False, f"stale release age={age_days:.1f}d"
+
+    base_id = re.sub(r"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|\d{4})$", "", mid)
+    if base_id != mid and base_id in known_ids:
+        return False, f"dated snapshot of known model {base_id}"
+
+    canonical_slug = (model.get("canonical_slug") or "").strip()
+    if canonical_slug and canonical_slug != mid and canonical_slug in known_ids:
+        return False, f"canonical alias of known model {canonical_slug}"
+
+    desc_low = (model.get("description") or "").lower()
+    if "is the same model as" in desc_low:
+        return False, "explicit alias description"
+
+    return True, "ok"
+
+
 def sync_and_detect_new_ai_models() -> tuple[list[dict], bool]:
     """
     Sync models with SQLite database.
@@ -3886,22 +3915,27 @@ def sync_and_detect_new_ai_models() -> tuple[list[dict], bool]:
 
     with DB_LOCK:
         cursor = DB.cursor()
-        count = cursor.execute("SELECT COUNT(*) FROM known_ai_models").fetchone()[0]
-        is_initial_seed = (count == 0)
+        known_ids = {r[0] for r in cursor.execute("SELECT id FROM known_ai_models").fetchall()}
+        is_initial_seed = (len(known_ids) == 0)
 
         new_models = []
         now = time.time()
         for m in latest_models:
-            row = cursor.execute("SELECT 1 FROM known_ai_models WHERE id = ?", (m["id"],)).fetchone()
-            if not row:
+            mid = m["id"]
+            if mid not in known_ids:
                 cursor.execute(
                     """INSERT OR IGNORE INTO known_ai_models 
                        (id, provider, name, context_length, description, created_timestamp, discovered_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (m["id"], m["provider"], m["name"], m["context_length"], m["description"], m["created_timestamp"], now)
+                    (mid, m["provider"], m["name"], m["context_length"], m["description"], m["created_timestamp"], now)
                 )
                 if not is_initial_seed:
-                    new_models.append(m)
+                    is_new, reason = is_genuinely_new_ai_model(m, now, known_ids)
+                    if is_new:
+                        new_models.append(m)
+                    else:
+                        log.info("AI Model Watcher: recorded %s without alerting (%s)", mid, reason)
+                known_ids.add(mid)
         DB.commit()
     return new_models, is_initial_seed
 
@@ -3913,12 +3947,18 @@ def format_new_model_alert(model: dict) -> str:
     if len(desc) > 200:
         desc = desc[:197] + "..."
 
+    created_ts = int(model.get("created_timestamp") or 0)
+    date_line = ""
+    if created_ts > 0:
+        rel_date = time.strftime("%d %b %Y", time.localtime(created_ts))
+        date_line = f"\n📅 <b>Dirilis:</b> <code>{html.escape(rel_date)}</code>"
+
     msg = (
         f"🚨 <b>MODEL AI BARU TERDETEKSI!</b>\n\n"
         f"{prov_icon} <b>Provider:</b> {html.escape(model['provider'])}\n"
         f"🏷️ <b>Model:</b> {html.escape(model['name'])}\n"
         f"🆔 <code>{html.escape(model['id'])}</code>\n"
-        f"🧠 <b>Context Window:</b> <code>{ctx}</code>"
+        f"🧠 <b>Context Window:</b> <code>{ctx}</code>{date_line}"
     )
     if desc:
         msg += f"\n\n📝 <i>{html.escape(desc)}</i>"
