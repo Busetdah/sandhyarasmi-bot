@@ -7399,6 +7399,138 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None) -> boo
         return True
 
 
+# ---------------------------------------------------------------------------
+# Stickers
+# ---------------------------------------------------------------------------
+
+STICKER_SECONDS = 2.9  # Telegram allows video stickers up to 3 seconds
+STICKER_VIDEO_BYTES = 256 * 1024
+STICKER_PHOTO_BYTES = 512 * 1024
+BOT_DOWNLOAD_BYTES = 20 * 1024 * 1024  # bots cannot download bigger files from Telegram
+STICKER_GATE = asyncio.Semaphore(2)
+STICKER_SCALE = "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+
+
+class StickerSource(NamedTuple):
+    file_id: str
+    moving: bool
+    size: int
+    seconds: float
+
+
+def sticker_sources(message) -> list[StickerSource]:
+    """The photos and videos in a message, in order; a carousel has several."""
+    if message.photo:
+        return [StickerSource(message.photo[-1].file_id, False, message.photo[-1].file_size or 0, 0)]
+    doc = message.document
+    is_picture = bool(doc) and (doc.mime_type or "").startswith("image/") and doc.mime_type != "image/gif"
+    if is_picture:
+        return [StickerSource(doc.file_id, False, doc.file_size or 0, 0)]
+    clip = message.animation or message.video or message.video_note or (doc if doc and re.match(r"video/|image/gif", doc.mime_type or "") else None)
+    if clip:
+        seconds = getattr(clip, "duration", 0) or 0
+        return [StickerSource(clip.file_id, True, clip.file_size or 0, getattr(seconds, "total_seconds", lambda: seconds)())]
+
+    found: list[StickerSource] = []
+
+    def walk(blocks):
+        for b in blocks or []:
+            kind = b.get("type")
+            if kind == "photo" and b.get("photo"):
+                best = b["photo"][-1]
+                found.append(StickerSource(best["file_id"], False, best.get("file_size") or 0, 0))
+            elif kind in ("video", "animation") and b.get(kind):
+                v = b[kind]
+                found.append(StickerSource(v["file_id"], True, v.get("file_size") or 0, v.get("duration") or 0))
+            elif isinstance(b.get("blocks"), list):
+                walk(b["blocks"])
+
+    walk(((message.api_kwargs or {}).get("rich_message") or {}).get("blocks"))
+    return found
+
+
+def make_sticker(path: str, moving: bool, start: float = 0) -> bytes | None:
+    """A 512 px WEBP, or for videos a WEBM of at most 3 seconds without sound that fits Telegram's size limit."""
+    if moving:
+        out, limit = path + ".webm", STICKER_VIDEO_BYTES
+        tries = [["-ss", str(start), "-i", path, "-t", str(STICKER_SECONDS), "-an", "-sn",
+                  "-vf", f"fps='min({fps},source_fps)',{STICKER_SCALE},setsar=1,format=yuv420p",  # fewer frames first: twice as fast
+                  "-c:v", "libvpx-vp9", "-b:v", rate, "-deadline", "realtime", "-cpu-used", "8",
+                  "-row-mt", "1", "-tile-columns", "1", "-threads", "6"]
+                 for rate, fps in (("560k", "30"), ("330k", "24"), ("170k", "15"))]
+    else:
+        out, limit = path + ".webp", STICKER_PHOTO_BYTES
+        tries = [["-i", path, "-frames:v", "1", "-vf", STICKER_SCALE, "-c:v", "libwebp", "-quality", q] for q in ("90", "60")]
+    for args in tries:
+        done = subprocess.run(
+            ["ffmpeg", "-y", "-nostdin", "-v", "error", *args, "-map_metadata", "-1", out], capture_output=True, timeout=60)
+        if done.returncode != 0:
+            log.warning("Sticker conversion failed: %s", done.stderr.decode(errors="replace")[-300:])
+            return None
+        with open(out, "rb") as f:
+            data = f.read()
+        if 0 < len(data) <= limit:
+            return data
+    return None
+
+
+async def sticker_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/stiker as a reply to, or caption of, a photo or video. For a carousel: /stiker 3. For a video: /stiker 5 starts at second 5."""
+    message = update.effective_message
+    if not message or not is_chat_allowed(message.chat_id, message.chat.type):
+        return
+    first = (message.text or message.caption or "").split()[0]
+    if "@" in first and first.split("@", 1)[1].lower() != (context.bot.username or "").lower():
+        return  # meant for another bot
+    target = message.reply_to_message
+    sources = sticker_sources(message) or (sticker_sources(target) if target else [])
+    if not sources:
+        await message.reply_text(
+            "Itu udah stiker jir" if target and target.sticker else
+            "Balas foto atau videonya pakai /stiker ya.\n\n• Foto ke-3 di album: /stiker 3\n• Video mulai detik ke-5: /stiker 5")
+        return
+    words = (message.text or message.caption or "").split()[1:3]
+    if not all(re.fullmatch(r"[0-9]{1,5}", w) for w in words):
+        await message.reply_text("Pakai angka aja ya, contoh: /stiker 3")
+        return
+    numbers = [int(w) for w in words]
+    index = numbers.pop(0) if len(sources) > 1 and numbers else 1
+    start = numbers[0] if numbers else 0
+    if index > len(sources):
+        await message.reply_text(f"Mentok cuma {len(sources)} jir")
+        return
+    if index == 0:
+        await message.reply_text("Mulainya dari 1 jir")
+        return
+    source = sources[index - 1]
+    if source.size > BOT_DOWNLOAD_BYTES:
+        await message.reply_text("Filenya kegedean, maksimal 20 MB ya.")
+        return
+    if source.moving and start and start >= source.seconds > 0:
+        await message.reply_text(f"Videonya cuma {source.seconds:.0f} detik jir")
+        return
+    async def show_busy():
+        try:
+            await message.reply_chat_action(ChatAction.CHOOSE_STICKER)
+        except Exception as e:
+            log.debug("Chat action for sticker failed: %s", e)
+
+    spawn(show_busy())
+    try:
+        async with STICKER_GATE:
+            with tempfile.TemporaryDirectory(prefix="sticker_") as folder:
+                path = os.path.join(folder, "in")
+                await (await context.bot.get_file(source.file_id)).download_to_drive(path, read_timeout=60)
+                data = await asyncio.to_thread(make_sticker, path, source.moving, start if source.moving else 0)
+        if not data:
+            await message.reply_text("⚠️ Yang ini nggak bisa dijadiin stiker.")
+            return
+        await message.reply_sticker(InputFile(data, filename="stiker.webm" if source.moving else "stiker.webp"), read_timeout=30, write_timeout=60)
+    except Exception as e:
+        log.warning("Sticker failed: %s", e)
+        await message.reply_text("⚠️ Gagal bikin stikernya, coba lagi sebentar ya.")
+
+
 async def periodic_maintenance_task():
     """Daily background maintenance: purge cache older than 60 days and clean orphan temp files."""
     while True:
@@ -7451,6 +7583,7 @@ async def post_init(application: Application):
         BotCommand("start", "Mulai & Tampilkan Menu Utama"),
         # Hidden from the rest of the group, so jumping to a photo does not fill the chat
         BotCommand("foto", "Lompat ke foto nomor sekian, contoh: /foto 2", api_kwargs={"is_ephemeral": True}),
+        BotCommand("stiker", "Balas foto atau video untuk dijadikan stiker"),
         BotCommand("aimodels", "Lihat Model AI Terbaru (Gemini, Claude, ChatGPT)"),
         BotCommand("checkai", "Cek Update Model AI Sekarang"),
         BotCommand("cookies", "Status Cookies"),
@@ -7543,6 +7676,8 @@ def main():
     app.add_handler(CommandHandler("help", start_command))
     app.add_handler(CommandHandler("ping", ping_command))
     app.add_handler(CommandHandler("foto", page_command, block=False))
+    app.add_handler(CommandHandler(["stiker", "sticker"], sticker_command, block=False))
+    app.add_handler(MessageHandler(filters.CaptionRegex(r"(?i)^/stic?ker(?:@\w+)?(?:\s|$)"), sticker_command, block=False))
     app.add_handler(CommandHandler("purgecache", purge_cache_command))
     app.add_handler(CommandHandler("allow", allow_command))
     app.add_handler(CommandHandler("allowgroup", allow_command))
