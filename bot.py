@@ -3,6 +3,7 @@ Telegram media-relay bot — ZERO-DOWNLOAD with intelligent Buffer Fallback, aut
 """
 
 import asyncio
+import hashlib
 import html
 import http.cookiejar
 import io
@@ -23,7 +24,8 @@ import threading
 import time
 import uuid
 from functools import lru_cache
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from typing import NamedTuple
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
 from urllib.request import getproxies
 
 import requests
@@ -44,6 +46,7 @@ from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     InputMediaAnimation,
     InputMediaAudio,
     InputMediaPhoto,
@@ -63,7 +66,7 @@ def get_no_preview_kwargs() -> dict:
     return {"disable_web_page_preview": True}
 
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.error import BadRequest, TimedOut
+from telegram.error import BadRequest, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -442,8 +445,20 @@ def init_db():
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_known_ai_models_provider ON known_ai_models(provider, created_timestamp)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS album_items (
+            token TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            items TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )"""
+    )
     try:
         conn.execute("ALTER TABLE cache ADD COLUMN caption TEXT")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE cache ADD COLUMN hd_side INTEGER")
     except sqlite3.OperationalError:
         pass
     try:
@@ -460,6 +475,21 @@ def init_db():
         conn.execute("DELETE FROM cache WHERE (kind IN ('photo', 'text') AND (url LIKE 'tiktok:%' OR url LIKE 'facebook:%')) OR url LIKE 'http%' AND (url LIKE '%aoBSCdEOKx4%' OR caption NOT LIKE '%<blockquote>%' OR caption LIKE '%expandable%' OR url LIKE '%DeIwpiiRz9D%' OR caption LIKE '%...' OR url LIKE '%threads.%' OR url LIKE '%/share/%' OR (url LIKE '%tiktok.%' AND kind IN ('photo', 'text')) OR (kind = 'text' AND (url LIKE '%/vt.%' OR url LIKE '%/vm.%' OR url LIKE '%tiktok.com%')) OR (kind IN ('text', 'photo') AND (url LIKE '%facebook.com%' OR url LIKE '%fb.watch%')) OR (kind = 'video' AND (url LIKE '%youtu%')) OR (kind = 'photo' AND url LIKE '%instagram.com%' AND url LIKE '%img_index%'))")
     except Exception as e:
         log.warning("Failed to purge stale threads/tiktok/caption cache: %s", e)
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            # Runs once: albums used to be cut to 10 items and Threads albums lost their photos, so fetch those again.
+            conn.execute("DELETE FROM cache WHERE (kind = 'album' AND json_array_length(file_id) = 10) OR url LIKE 'threads:%' OR url LIKE '%threads.%'")
+            conn.execute("PRAGMA user_version = 1")
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+            # Runs once: Instagram videos cached before the HD button existed do not know whether a sharper version exists.
+            conn.execute("DELETE FROM cache WHERE kind = 'video' AND (url LIKE 'instagram:%' OR url LIKE '%instagram.com/%')")
+            conn.execute("PRAGMA user_version = 2")
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 7:
+            # Runs once: albums cached before the carousel have no carousel text, or hold photos with an added frame.
+            conn.execute("DELETE FROM cache WHERE kind = 'album'")
+            conn.execute("PRAGMA user_version = 7")
+    except sqlite3.Error as e:
+        log.warning("Could not drop outdated cache rows: %s", e)
     try:
         cutoff = time.time() - (CACHE_RETENTION_DAYS * 86400)
         c = conn.execute("DELETE FROM cache WHERE created_at < ?", (cutoff,))
@@ -696,24 +726,24 @@ def cache_key(url: str) -> str:
 def cache_get(url: str):
     # The second value finds rows written before cache_key() existed.
     row = DB.execute(
-        "SELECT kind, file_id, caption, full_html FROM cache WHERE url IN (?, ?) ORDER BY created_at DESC LIMIT 1", (cache_key(url), url)
+        "SELECT kind, file_id, caption, full_html, hd_side FROM cache WHERE url IN (?, ?) ORDER BY created_at DESC LIMIT 1", (cache_key(url), url)
     ).fetchone()
     if not row:
         return None
-    kind, file_id, caption, full_html = row
+    kind, file_id, caption, full_html, hd_side = row
     if kind == "album":
         try:
             items = json.loads(file_id)
             return {"kind": "album", "items": items, "caption": caption, "full_html": full_html}
         except Exception:
             return None
-    return {"kind": kind, "file_id": file_id, "caption": caption, "full_html": full_html}
+    return {"kind": kind, "file_id": file_id, "caption": caption, "full_html": full_html, "hd_side": hd_side}
 
 
-def cache_set(url: str, kind: str, file_id: str, caption: str | None = None, full_html: str | None = None):
+def cache_set(url: str, kind: str, file_id: str, caption: str | None = None, full_html: str | None = None, hd_side: int | None = None):
     DB.execute(
-        "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, full_html, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (cache_key(url), kind, file_id, caption, full_html, time.time()),
+        "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, full_html, hd_side, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (cache_key(url), kind, file_id, caption, full_html, hd_side, time.time()),
     )
     DB.commit()
 
@@ -732,6 +762,33 @@ def cache_set_album(url: str, items: list, caption: str | None = None, full_html
     DB.commit()
 
 
+def album_token(url: str) -> str:
+    return hashlib.sha256(cache_key(url).encode()).hexdigest()[:16]
+
+
+def remember_album(url: str, items: list[dict]) -> str:
+    """Keep the source links of an album, so its picker buttons keep working after a restart."""
+    token = album_token(url)
+    DB.execute(
+        "INSERT OR REPLACE INTO album_items (token, url, items, created_at) VALUES (?, ?, ?, ?)",
+        (token, url, json.dumps([{k: it.get(k) for k in ("url", "kind", "file_id")} for it in items]), time.time()),
+    )
+    DB.commit()
+    return token
+
+
+def recall_album(token: str) -> tuple[str, list[dict]] | None:
+    row = DB.execute("SELECT url, items FROM album_items WHERE token = ?", (token,)).fetchone()
+    if not row:
+        return None
+    url, items = row[0], json.loads(row[1])
+    if not all(it.get("file_id") for it in items):  # saved before previews needed the file_ids
+        sent = (cache_get(url) or {}).get("items") or []
+        if len(sent) == len(items):
+            items = [{**it, "file_id": x["file_id"]} for it, x in zip(items, sent)]
+    return url, items
+
+
 def purge_old_cache(days: int = CACHE_RETENTION_DAYS) -> int:
     """Purge cache entries older than specified days (default: 60 days / 2 months) and vacuum SQLite."""
     cutoff = time.time() - (days * 86400)
@@ -743,6 +800,7 @@ def purge_old_cache(days: int = CACHE_RETENTION_DAYS) -> int:
             else:
                 cursor = conn.execute("DELETE FROM cache WHERE created_at < ?", (cutoff,))
             deleted_count = cursor.rowcount
+            conn.execute("DELETE FROM album_items WHERE created_at < ?", (time.time() - CACHE_RETENTION_DAYS * 86400,))
         conn.close()
         if deleted_count > 0:
             log.info("Purged %d cache entries older than %d days (%d months)", deleted_count, days, max(1, days // 30))
@@ -789,6 +847,7 @@ def clean_orphan_temp_files() -> int:
 # Helpers: Caption formatting & Platform Detection
 # ---------------------------------------------------------------------------
 
+ALBUM_LIMIT = 30  # Instagram and Threads allow 20 items; Facebook posts can hold more
 RICH_TEXT_LIMIT = 30000  # Telegram allows 32768 characters in a rich message
 
 
@@ -904,12 +963,14 @@ def media_caption_budget(clean_uploader: str, platform: str) -> int:
     return max(100, 1020 - utf16_len(footer_plain) - 2)  # -2 for \n\n
 
 
-def format_full_caption(info: dict, url: str) -> str | None:
+def format_full_caption(info: dict, url: str, always: bool = False) -> str | None:
     """Rich-message body for media posts whose text is too long for a caption:
-    first paragraph open, the rest in a dropdown. None when the normal caption already shows everything."""
+    first paragraph open, the rest in a dropdown. None when the normal caption already shows everything,
+    unless always is set (carousels need a rich body too): short text is then shown open, without a dropdown."""
     text, clean_uploader = clean_metadata_fields(info, url)
     platform = detect_platform_name(url)
-    if utf16_len(text) <= media_caption_budget(clean_uploader, platform):
+    fits = utf16_len(text) <= media_caption_budget(clean_uploader, platform)
+    if fits and not always:
         return None
     if len(text) > RICH_TEXT_LIMIT:
         text = text[:RICH_TEXT_LIMIT].rstrip() + "..."
@@ -918,7 +979,9 @@ def format_full_caption(info: dict, url: str) -> str | None:
         return html.escape(part.strip()).replace("\n", "<br>")
 
     first, _, rest = re.sub(r"\n[^\S\n]*\n\s*", "\n\n", text).partition("\n\n")
-    out = f"<blockquote>{to_html(first)}</blockquote>"
+    if fits:
+        first, rest = text, ""
+    out = f"<blockquote>{to_html(first)}</blockquote>" if first.strip() else ""
     if rest.strip():
         out += f"<details><summary>Baca selengkapnya</summary><p>{to_html(rest)}</p></details>"
     by = f"by {html.escape(clean_uploader)} " if clean_uploader else ""
@@ -1200,7 +1263,7 @@ def extract_tiktok(url: str) -> dict | None:
     target_dl_url = resolved_url or url
     try:
         log.info("Trying yt-dlp extraction fallback for TikTok: %s", target_dl_url)
-        info = ytdlp_extract(target_dl_url)
+        info = ytdlp_extract_cookies_last(target_dl_url)
         if info:
             return info
     except Exception as e:
@@ -1318,7 +1381,19 @@ class _YtdlpSilentLogger:
         self.errors.append(str(msg))
 
 
-def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
+def ytdlp_extract_cookies_last(url: str) -> dict | None:
+    """yt-dlp without cookies, and once more with them only when that failed and a login could help."""
+    info = ytdlp_extract(url)
+    if (info is None or info.get("_kind") == "error") and has_active_cookies() and site_of(url) in ("instagram", "facebook", "tiktok"):
+        log.info("yt-dlp needs a login, trying the stored cookies for %s", url)
+        with_cookies = ytdlp_extract(url, use_cookies=True)
+        if with_cookies:
+            with_cookies["_used_cookies"] = True
+            return with_cookies
+    return info
+
+
+def ytdlp_extract(url: str, use_cookies: bool = False) -> dict | None:
     site = site_of(url)
     is_ig = site == "instagram"
     is_fb = site == "facebook"
@@ -1760,6 +1835,13 @@ def extract_ig_polaris_web(clean_url: str, shortcode: str) -> dict | None:
                     "description": caption,
                     "uploader": uploader,
                     "_kind": "video",
+                    "_shortcode": shortcode,
+                    # Often missing; width/height above are then the original's size, not this file's
+                    "_sent_side": min(best_v.get("width") or 0, best_v.get("height") or 0),
+                    "_dash_side": max(
+                        (min(int(w), int(h)) for w, h in re.findall(r'width="(\d+)" height="(\d+)"', inner.get("video_dash_manifest") or "")),
+                        default=0,
+                    ),
                 }
                 res.update(music_dict)
                 return res
@@ -1908,7 +1990,7 @@ def extract_ig_embed(clean_url: str) -> dict | None:
     return None
 
 
-def extract_ig_graphql(shortcode: str) -> dict | None:
+def extract_ig_graphql(shortcode: str, use_cookies: bool = False) -> dict | None:
     """Query Instagram GraphQL endpoint for full shortcode media details (especially carousels)."""
     if not shortcode:
         return None
@@ -1930,7 +2012,7 @@ def extract_ig_graphql(shortcode: str) -> dict | None:
                 "hoisted_reply_id": None,
             }),
         }
-        cookies_jar = get_loaded_cookiejar()
+        cookies_jar = get_loaded_cookiejar() if use_cookies else None
         resp = HTTP_SESSION.post(url, headers=headers, data=data, cookies=cookies_jar, timeout=EXTRACT_TIMEOUT if cookies_jar else 8)
         if resp.status_code != 200:
             log.debug("Instagram GraphQL returned %d for shortcode %s", resp.status_code, shortcode)
@@ -2077,72 +2159,68 @@ def gallerydl_extract(url: str, use_cookies: bool = True) -> dict | None:
         }
 
 
-def extract_instagram(url: str) -> dict | None:
-    """Extract Instagram post using Optimized Hybrid Pipeline:
-    1. Reels or with cookies: Prioritize yt-dlp for full 1080p source quality
-    2. Try Public Embed JSON (Fast ~0.5s, No cookies, full carousel and max resolution support)
-    3. Try Instagram GraphQL API (Direct metadata, supports authenticated sessions and carousels)
-    4. Try gallery-dl (Superb for photo & carousel albums with/without cookies)
-    5. Fallback: Public yt-dlp & Official oEmbed API (for posts only, never for reels)
-    """
-    clean_url = re.sub(r"\?.*$", "", url).rstrip("/") + "/"
-    log.info("Extracting Instagram (Hybrid Pipeline) for clean URL: %s", clean_url)
-
-    use_auth = has_active_cookies()
+def _extract_instagram_routes(clean_url: str, use_auth: bool) -> dict | None:
+    """One pass over the Instagram routes: the public ones, or (use_auth) the ones that need the stored cookies."""
     is_reel = any(k in clean_url.lower() for k in ("/reel/", "/reels/"))
     m_sc = IG_SHORTCODE_RE.search(clean_url)
     shortcode = m_sc.group(1) if m_sc else None
 
-    # 1. Prioritize yt-dlp for Reels (Full 1080p pristine quality for video)
-    if is_reel:
+    def via_ytdlp() -> dict | None:
         log.info("Attempting yt-dlp extraction for Instagram (auth=%s, is_reel=%s) for %s", use_auth, is_reel, clean_url)
-        ytdlp_res = ytdlp_extract(clean_url, use_cookies=use_auth)
-        if ytdlp_res and (ytdlp_res.get("formats") or ytdlp_res.get("url") or ytdlp_res.get("entries")):
-            log.info("Instagram extracted via yt-dlp (full 1080p pristine quality)")
-            return ytdlp_res
+        res = ytdlp_extract(clean_url, use_cookies=use_auth)
+        if res and (res.get("formats") or res.get("url") or res.get("entries") or res.get("items")):
+            log.info("Instagram extracted via yt-dlp")
+            return res
+        return None
 
-    # 2. If authenticated cookies are active, try /api/v1/media/{media_id}/info/ first (full-res + background music metadata)
-    if use_auth and shortcode:
-        media_id = ig_shortcode_to_media_id(shortcode)
-        if media_id:
-            auth_info = extract_ig_media_info_auth(media_id)
-            if auth_info:
-                return auth_info
-
-    # 3. Try Polaris Web SSR JSON (Fast ~1s, Zero Cookies, full original photo resolution)
-    if shortcode:
-        polaris_info = extract_ig_polaris_web(clean_url, shortcode)
-        if polaris_info:
-            return polaris_info
-
-    # 4. Try Instagram Embed JSON (Fast, Public, No Cookies, Full Carousel support)
-    embed_info = extract_ig_embed(clean_url)
-    if embed_info:
-        log.info("Instagram extracted via Public Embed (Zero Cookies)")
-        return embed_info
-
-    # 5. Try Instagram GraphQL API (public posts work without cookies too)
-    if shortcode:
-        gql_info = extract_ig_graphql(shortcode)
-        if gql_info:
-            log.info("Instagram extracted via GraphQL API for %s", shortcode)
-            return gql_info
+    # Reels: yt-dlp first, it has the full 1080p source
+    if is_reel:
+        info = via_ytdlp()
+        if info:
+            return info
 
     if use_auth:
-        gdl_res = gallerydl_extract(clean_url, use_cookies=True)
-        if gdl_res and (gdl_res.get("_kind") == "album" or gdl_res.get("url") or gdl_res.get("items")):
+        media_id = ig_shortcode_to_media_id(shortcode) if shortcode else None
+        info = extract_ig_media_info_auth(media_id) if media_id else None
+    else:
+        # Polaris SSR JSON has the original resolution, the embed page is the lighter second choice
+        info = (extract_ig_polaris_web(clean_url, shortcode) if shortcode else None) or extract_ig_embed(clean_url)
+    if info:
+        return info
+
+    if shortcode:
+        info = extract_ig_graphql(shortcode, use_cookies=use_auth)
+        if info:
+            log.info("Instagram extracted via GraphQL API for %s", shortcode)
+            return info
+
+    if use_auth:
+        info = gallerydl_extract(clean_url, use_cookies=True)
+        if info:
             log.info("Instagram extracted via gallery-dl (authenticated=True)")
-            return gdl_res
+            return info
 
-    # 5. Fallback: Try yt-dlp if not run earlier (e.g. standard video posts)
-    if not is_reel:
-        log.info("Attempting yt-dlp extraction for Instagram (authenticated=%s) for %s", use_auth, clean_url)
-        ytdlp_res = ytdlp_extract(clean_url, use_cookies=use_auth)
-        if ytdlp_res and (ytdlp_res.get("formats") or ytdlp_res.get("url") or ytdlp_res.get("entries")):
-            log.info("Instagram extracted via yt-dlp")
-            return ytdlp_res
+    return None if is_reel else via_ytdlp()
 
-    # 6. Fallback: Try official oEmbed API (Public metadata & photo fallback for posts only, NEVER for reels)
+
+def extract_instagram(url: str) -> dict | None:
+    """Extract an Instagram post. Public routes first; the stored cookies are only used when all of those fail,
+    so the session is rarely touched and lives longer. oEmbed (thumbnail only, never for reels) comes last."""
+    clean_url = re.sub(r"\?.*$", "", url).rstrip("/") + "/"
+    log.info("Extracting Instagram (Hybrid Pipeline) for clean URL: %s", clean_url)
+    is_reel = any(k in clean_url.lower() for k in ("/reel/", "/reels/"))
+
+    info = _extract_instagram_routes(clean_url, use_auth=False)
+    if info:
+        return info
+    if has_active_cookies():
+        log.info("Public Instagram routes failed, trying the stored cookies for %s", clean_url)
+        info = _extract_instagram_routes(clean_url, use_auth=True)
+        if info:
+            info["_used_cookies"] = True
+            return info
+
+    # Last resort: try official oEmbed API (Public metadata & photo fallback for posts only, NEVER for reels)
     if not is_reel:
         try:
             api_url = f"https://www.instagram.com/api/v1/oembed/?url={quote(clean_url)}"
@@ -2296,19 +2374,40 @@ def extract_threads_embed(shortcode: str) -> dict | None:
         media_items = []
         seen_urls = set()
 
-        # A. Video elements (only real video in the post)
-        for v in soup_embed.find_all("video"):
-            src = v.get("src")
+        # Videos and images together, in the order they appear in the post
+        for tag in soup_embed.find_all(["video", "img"]):
+            src = tag.get("src")
+            if not src and tag.name == "video":
+                src_tag = tag.find("source")
+                src = src_tag.get("src") if src_tag else None
             if not src:
-                src_tag = v.find("source")
-                if src_tag:
-                    src = src_tag.get("src")
-            if src:
-                clean_src = html.unescape(src).replace("&amp;", "&")
-                if not any(k in clean_src.lower() for k in ["/rsrc.php", "static.", "dash_audio", "audio_aac", "_audio"]):
-                    if clean_src not in seen_urls:
-                        seen_urls.add(clean_src)
-                        media_items.append({"url": clean_src, "kind": "video"})
+                continue
+            clean_src = html.unescape(src).replace("&amp;", "&")
+            low_src = clean_src.lower()
+            if clean_src in seen_urls:
+                continue
+
+            if tag.name == "video":
+                if any(k in low_src for k in ["/rsrc.php", "static.", "dash_audio", "audio_aac", "_audio"]):
+                    continue
+                seen_urls.add(clean_src)
+                media_items.append({"url": clean_src, "kind": "video"})
+                continue
+
+            parent_classes = " ".join(" ".join(p.get("class") or []) for p in tag.parents if p.name not in ("body", "html", "[document]"))
+            own_text = " ".join(tag.get("class") or []) + " " + (tag.get("alt") or "")
+            if any(k in own_text.lower() for k in ["avatar", "profile"]) or "author" in " ".join(tag.get("class") or []).lower():
+                continue
+            if any(k in parent_classes.lower() for k in ["avatar", "profile", "author", "linkattachment", "communitytag", "topictag"]):
+                continue
+            # Skip Facebook/Instagram static bundles, favicons, webp UI icons
+            if is_avatar_url(clean_src) or any(k in low_src for k in ["/rsrc.php", "static.", "favicon", ".webp"]):
+                continue
+            # Real attachments can share the t39.* path of the generated preview cards; the media container tells them apart
+            if "MediaContainer" not in parent_classes and is_threads_generic_card(clean_src):
+                continue
+            seen_urls.add(clean_src)
+            media_items.append({"url": clean_src, "kind": "photo"})
 
         # Video in scripts if directly provided for this post
         if not media_items:
@@ -2324,41 +2423,6 @@ def extract_threads_embed(shortcode: str) -> dict | None:
                                 break
                 except Exception:
                     pass
-
-        # B. Image elements (preserve sequential carousel order, ignore avatars & link preview icons)
-        for img in soup_embed.find_all("img"):
-            src = img.get("src")
-            if not src:
-                continue
-            clean_src = html.unescape(src).replace("&amp;", "&")
-            if is_avatar_url(clean_src) or is_threads_generic_card(clean_src):
-                continue
-
-            # Check if image or parent belongs to avatar/profile/identity container
-            is_avatar = False
-            img_cls = " ".join(img.get("class", [])) if isinstance(img.get("class"), list) else str(img.get("class") or "")
-            if any(k in img_cls.lower() for k in ["avatar", "profile", "author"]):
-                is_avatar = True
-            if any(k in (img.get("alt") or "").lower() for k in ["profile", "avatar"]):
-                is_avatar = True
-
-            p = img.parent
-            while p and p.name not in ("body", "[document]"):
-                p_cls = " ".join(p.get("class", [])) if isinstance(p.get("class"), list) else str(p.get("class") or "")
-                if any(k in p_cls.lower() for k in ["avatar", "profile", "authoridentity", "author", "linkattachment"]):
-                    is_avatar = True
-                    break
-                p = p.parent
-            if is_avatar:
-                continue
-
-            # Skip Facebook/Instagram static bundles, favicons, webp UI icons
-            if any(k in clean_src.lower() for k in ["/rsrc.php", "static.", "favicon", ".webp"]):
-                continue
-
-            if clean_src not in seen_urls:
-                seen_urls.add(clean_src)
-                media_items.append({"url": clean_src, "kind": "photo"})
 
         if len(media_items) > 1:
             log.info("Threads embed parsed %d carousel items for %s", len(media_items), shortcode)
@@ -2746,7 +2810,7 @@ def fb_get(sess, url: str, timeout: float) -> tuple:
     return None, hops
 
 
-def extract_facebook(url: str) -> dict | None:
+def _extract_facebook(url: str, use_cookies: bool) -> dict | None:
     """Extract Facebook media (video, reels, photo, album, or text) via yt-dlp, Comet SSR JSON & OpenGraph scraper."""
     clean_url = url.strip()
     is_video_hint = any(k in clean_url.lower() for k in ["/reel/", "/watch", "fb.watch", "/videos/", "/share/v/", "/share/r/", "video.php"])
@@ -2756,7 +2820,7 @@ def extract_facebook(url: str) -> dict | None:
     if is_video_hint:
         try:
             tried_ytdlp_urls.add(clean_url)
-            info = ytdlp_extract(clean_url)
+            info = ytdlp_extract(clean_url, use_cookies=use_cookies)
             if info is not None:
                 if info.get("_kind") != "album":
                     info["_kind"] = "photo" if info.get("ext") in ("jpg", "jpeg", "png", "webp") else "video"
@@ -2767,7 +2831,7 @@ def extract_facebook(url: str) -> dict | None:
 
     # 2. Fetch page primarily with curl_cffi Chrome impersonation (single fetch with full Comet SSR JSON + clean scontent URLs).
     # Fall back to facebookexternalhit/1.1 or Twitterbot/1.0 if curl_cffi fails or returns unusable HTML.
-    cookies_jar = get_loaded_cookiejar()
+    cookies_jar = get_loaded_cookiejar() if use_cookies else None
     html_text = ""
     resp = None
     used_curl_cffi = False
@@ -2838,7 +2902,7 @@ def extract_facebook(url: str) -> dict | None:
         if any(k in cand.lower() for k in ["/reel/", "/watch", "fb.watch", "/videos/"]):
             try:
                 tried_ytdlp_urls.add(cand)
-                info = ytdlp_extract(cand)
+                info = ytdlp_extract(cand, use_cookies=use_cookies)
                 if info is not None:
                     if info.get("_kind") != "album":
                         info["_kind"] = "photo" if info.get("ext") in ("jpg", "jpeg", "png", "webp") else "video"
@@ -2898,7 +2962,7 @@ def extract_facebook(url: str) -> dict | None:
                 if cand and cand not in tried_ytdlp_urls:
                     try:
                         tried_ytdlp_urls.add(cand)
-                        info_hd = ytdlp_extract(cand)
+                        info_hd = ytdlp_extract(cand, use_cookies=use_cookies)
                         if info_hd and (info_hd.get("formats") or info_hd.get("url")):
                             log.info("Facebook HD video extracted via yt-dlp for %s", cand)
                             if info_hd.get("_kind") != "album":
@@ -3160,7 +3224,7 @@ def extract_facebook(url: str) -> dict | None:
         log.info("Facebook album extracted with %d images for %s", len(image_urls), clean_url)
         return {
             "_kind": "album",
-            "items": [{"url": u, "kind": "photo"} for u in image_urls[:10]],
+            "items": [{"url": u, "kind": "photo"} for u in image_urls[:ALBUM_LIMIT]],
             "title": caption,
             "description": caption,
             "uploader": uploader,
@@ -3181,7 +3245,7 @@ def extract_facebook(url: str) -> dict | None:
     # 6. Fallback to general yt-dlp if not tried yet
     if not is_video_hint:
         try:
-            info = ytdlp_extract(clean_url)
+            info = ytdlp_extract(clean_url, use_cookies=use_cookies)
             if info is not None:
                 if info.get("_kind") != "album":
                     info["_kind"] = "photo" if info.get("ext") in ("jpg", "jpeg", "png", "webp") else "video"
@@ -3201,6 +3265,19 @@ def extract_facebook(url: str) -> dict | None:
         }
 
     return None
+
+
+def extract_facebook(url: str) -> dict | None:
+    """Facebook without cookies first; the stored cookies are only tried when that finds no media."""
+    info = _extract_facebook(url, use_cookies=False)
+    if (info is None or info.get("_kind") in ("text", "error")) and has_active_cookies():
+        log.info("No public Facebook media, trying the stored cookies for %s", url)
+        with_cookies = _extract_facebook(url, use_cookies=True)
+        if with_cookies:
+            with_cookies["_used_cookies"] = True
+            return with_cookies
+    return info
+
 
 def get_best_twitter_image_url(u: str) -> str:
     """Ensure Twitter image URL fetches the 100% original uncompressed resolution (?name=orig)."""
@@ -3439,7 +3516,7 @@ def extract_info(url: str) -> dict | None:
         if site_info:
             return site_info
 
-    info = ytdlp_extract(url)
+    info = ytdlp_extract_cookies_last(url)
     if info is not None:
         if info.get("_kind") not in ("album", "error", "text"):
             info["_kind"] = "photo" if info.get("ext") in ("jpg", "jpeg", "png", "webp") else "video"
@@ -3593,11 +3670,17 @@ async def cloud_upload_via_worker(
     height: int | None = None,
     thumbnail_url: str | None = None,
     status_msg_id: int | None = None,
+    filesize: int | None = None,
 ) -> dict | None:
     """Trigger Cloudflare Worker to directly stream-upload media to Telegram (True Zero-Download up to 50MB in ~1.5s)."""
     if not WORKER_BASE_URL:
         return None
     endpoint = f"{WORKER_BASE_URL}/cloud-upload"
+    # The worker normally answers in 3-7s but sometimes hangs at random; give up early so the next route can take over.
+    if filesize and filesize > 20 * 1024 * 1024:
+        timeout = 45
+    else:
+        timeout = 15 if kind == "photo" or filesize else 20
 
     secret = WORKER_TOKEN or "REMOVED"
     tg_base = os.environ.get("TELEGRAM_API_BASE_URL", "").strip()
@@ -3629,7 +3712,7 @@ async def cloud_upload_via_worker(
             endpoint,
             json=payload,
             headers={"x-gateway-secret": secret},
-            timeout=45,
+            timeout=timeout,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -4343,6 +4426,15 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if data.startswith("orig:"):
         await send_original_photo(query, data.split(":", 1)[1], context.bot)
         return
+    if data.startswith("alb:"):
+        await open_album_picker(query, context.bot)
+        return
+    if data.startswith("pick:"):
+        await handle_picker_button(query, context.bot)
+        return
+    if data.startswith("hd:"):
+        await send_hd_video(query, data.split(":", 1)[1], context.bot)
+        return
     if data.startswith(("yt_aud:", "yt_vid:")):
         choice, token = data.split(":", 1)
         session = PENDING_YOUTUBE_MUSIC.pop(token, None)
@@ -4950,30 +5042,483 @@ async def attach_original_button(bot, chat_id: int, message_id: int, media_url: 
         log.debug("Could not attach original-file button for %s: %s", page_url, e)
 
 
+def instagram_hd(info: dict, url: str) -> tuple[str, int] | None:
+    """(shortcode, short side) when Instagram has a sharper version than the one sent, else None.
+    The ready-made H.264 file with sound stops at 720p; anything above is a silent VP9 stream that must be merged."""
+    if site_of(url) != "instagram":
+        return None
+    m = IG_SHORTCODE_RE.search(url)
+    shortcode = info.get("_shortcode") or (m.group(1) if m else None) or info.get("id")
+    if not shortcode or not re.fullmatch(r"[A-Za-z0-9_-]{5,50}", str(shortcode)):
+        return None
+    sent_side = info.get("_sent_side") or 720
+    best = max(
+        (min(f["width"], f["height"]) for f in info.get("formats") or [] if f.get("width") and f.get("height")),
+        default=info.get("_dash_side") or 0,
+    )
+    return (shortcode, best) if best > sent_side * 1.1 else None
+
+
+def hd_markup(shortcode: str, side: int) -> InlineKeyboardMarkup:
+    # Everything needed is in the button itself, so it keeps working after a restart.
+    return InlineKeyboardMarkup([[InlineKeyboardButton(f"🎬 Versi {side}p", callback_data=f"hd:{shortcode}")]])
+
+
+async def attach_hd_button(bot, chat_id: int, message_id: int, shortcode: str, side: int):
+    try:
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=hd_markup(shortcode, side))
+    except Exception as e:
+        log.warning("Could not attach the HD button for %s: %s", shortcode, e)
+
+
+class PrivateMessage(NamedTuple):
+    """A message only one person sees: ephemeral in groups, an ordinary one in the private chat."""
+    chat_id: int
+    user_id: int
+    ephemeral_id: int | None
+    message_id: int
+
+
+def private_ref(query) -> PrivateMessage:
+    m = query.message
+    return PrivateMessage(m.chat.id, query.from_user.id, (m.api_kwargs or {}).get("ephemeral_message_id"), m.message_id)
+
+
+async def private_send(query, bot, method: str, **kwargs) -> PrivateMessage:
+    """Answer a button press so that only the person who pressed it sees the message.
+    Telegram allows this for 15 seconds after the press: send something at once, then private_edit() it."""
+    pressed = private_ref(query)
+    group = query.message.chat.type != ChatType.PRIVATE
+    if group:
+        kwargs["ephemeral_message_parameters"] = {"receiver_user_id": pressed.user_id}
+        if query.id:
+            kwargs["ephemeral_message_parameters"]["callback_query_id"] = query.id
+    if not pressed.ephemeral_id:
+        kwargs["reply_parameters"] = {"message_id": pressed.message_id}
+    sent = await bot.do_api_request(method, api_kwargs={"chat_id": pressed.chat_id, "disable_notification": True, **kwargs})
+    ref = PrivateMessage(pressed.chat_id, pressed.user_id, sent.get("ephemeral_message_id"), sent["message_id"])
+    if group and not ref.ephemeral_id:
+        await private_delete(bot, ref)
+        raise RuntimeError("Telegram sent a private message publicly")
+    return ref
+
+
+def _private_target(ref: PrivateMessage) -> dict:
+    if ref.ephemeral_id:
+        return {"chat_id": ref.chat_id, "receiver_user_id": ref.user_id, "ephemeral_message_id": ref.ephemeral_id}
+    return {"chat_id": ref.chat_id, "message_id": ref.message_id}
+
+
+async def private_edit(bot, ref: PrivateMessage, what: str, **kwargs):
+    """what: Text, Media or ReplyMarkup. Uploads go in as extra keyword arguments named in attach://<name>."""
+    await bot.do_api_request(
+        f"edit{'Ephemeral' if ref.ephemeral_id else ''}Message{what}", api_kwargs={**_private_target(ref), **kwargs},
+        read_timeout=180.0, write_timeout=180.0,
+    )
+
+
+async def private_delete(bot, ref: PrivateMessage):
+    try:
+        await bot.do_api_request("deleteEphemeralMessage" if ref.ephemeral_id else "deleteMessage", api_kwargs=_private_target(ref))
+    except Exception as e:
+        log.debug("Could not delete a private message: %s", e)
+
+
+ALBUM_PICKERS: dict[tuple[int, int], tuple[PrivateMessage, str]] = {}  # (chat, person) -> their open picker and album token
+ALBUM_IN_PROGRESS: set[tuple[int, str, int]] = set()
+MAX_UPLOAD_BYTES = 49 * 1024 * 1024
+
+
+def album_closed_markup(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📥 Ambil foto", callback_data=f"alb:{token}:open")]])
+
+
+def source_link_expired(url: str) -> bool:
+    m = re.search(r"[?&]oe=([0-9A-Fa-f]{8})(?:&|$)", url)
+    return bool(m) and int(m.group(1), 16) < time.time() + 600
+
+
+def direct_download_url(url: str) -> str | None:
+    """A link that makes the browser save the file. Only Meta's servers offer this (dl=1); None for the others."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if not host.endswith((".cdninstagram.com", ".fbcdn.net")) or source_link_expired(url):
+        return None
+    if host.startswith("instagram."):
+        host = "scontent.cdninstagram.com"  # the original host can be a cache inside one internet provider
+    link = f"https://{host}{parts.path}?{parts.query}&dl=1"
+    return link if len(link) <= 2000 else None
+
+
+def album_picker_markup(token: str, items: list[dict], n: int) -> InlineKeyboardMarkup:
+    total = len(items)
+    link = direct_download_url(items[n - 1]["url"])
+    get = (
+        InlineKeyboardButton("⬇️ Download", url=link) if link
+        else InlineKeyboardButton("📎 Kirim file", callback_data=f"pick:{token}:get:{n}")
+    )
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("◀️", callback_data=f"pick:{token}:go:{(n - 2) % total + 1}"),
+            InlineKeyboardButton(f"{n}/{total}", callback_data=f"pick:{token}:list:{n}"),
+            InlineKeyboardButton("▶️", callback_data=f"pick:{token}:go:{n % total + 1}"),
+        ],
+        [get],
+        [
+            InlineKeyboardButton(f"📦 Semua ({total})", callback_data=f"pick:{token}:all:{n}"),
+            InlineKeyboardButton("✖️ Tutup", callback_data=f"pick:{token}:close:{n}"),
+        ],
+    ])
+
+
+def album_numbers_markup(token: str, items: list[dict], n: int) -> InlineKeyboardMarkup:
+    numbers = [
+        InlineKeyboardButton(
+            f"{'• ' if i == n else ''}{'🎬 ' if it['kind'] == 'video' else ''}{i}", callback_data=f"pick:{token}:go:{i}")
+        for i, it in enumerate(items, 1)
+    ]
+    return InlineKeyboardMarkup([numbers[i:i + 5] for i in range(0, len(numbers), 5)])
+
+
+def refresh_album(token: str) -> list[dict]:
+    """Read the post again for new source links (they expire after a few days). Keeps the old ones when that fails."""
+    url, items = recall_album(token)
+    fresh = ((extract_info(url) or {}).get("items") or [])[:ALBUM_LIMIT]
+    if [it["kind"] for it in fresh] != [it["kind"] for it in items]:
+        return items
+    items = [{**old, "url": new["url"]} for old, new in zip(items, fresh)]
+    remember_album(url, items)
+    return items
+
+
+def _fetch_original(url: str) -> bytes | None:
+    """The untouched file; None when unavailable, b"" when it is too big to send."""
+    try:
+        with HTTP_SESSION.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30, stream=True) as r:
+            if r.status_code != 200 or not r.headers.get("Content-Type", "").startswith(("image/", "video/", "application/octet-stream")):
+                return None
+            data = bytearray()
+            for part in r.iter_content(256 * 1024):
+                data += part
+                if len(data) > MAX_UPLOAD_BYTES:
+                    return b""
+            return bytes(data) or None
+    except requests.RequestException as e:
+        log.info("Original album file download failed: %s", e)
+    return None
+
+
+def _original_name(url: str, n: int, kind: str, content: bytes) -> str:
+    if kind == "video":
+        ext = "mp4"
+    else:
+        ext = "png" if content.startswith(b"\x89PNG") else "webp" if content[8:12] == b"WEBP" else "gif" if content.startswith(b"GIF8") else "jpg"
+    return f"{detect_platform_name(url)}_{n}.{ext}"
+
+
+async def send_album_original(bot, ref: PrivateMessage, token: str, n: int):
+    """Turn the private 'please wait' message into item n as an untouched file."""
+    url, items = recall_album(token)
+    content = await asyncio.to_thread(_fetch_original, items[n - 1]["url"])
+    if content is None:
+        items = await asyncio.to_thread(refresh_album, token)
+        content = await asyncio.to_thread(_fetch_original, items[n - 1]["url"])
+    if not content:
+        why = "gagal diambil. Mungkin postingannya sudah dihapus." if content is None else "lebih dari 50 MB, lewat batas kirim bot."
+        await private_edit(bot, ref, "Text", text=f"⚠️ Nomor {n} {why}")
+        return
+    name = _original_name(url, n, items[n - 1]["kind"], content)
+    await private_edit(
+        bot, ref, "Media", media={"type": "document", "media": "attach://file", "caption": f"📎 {n}/{len(items)}"},
+        file=InputFile(content, filename=name),
+    )
+
+
+async def send_album_originals(bot, ref: PrivateMessage, token: str):
+    """Turn the private 'please wait' message into one message holding every item as an untouched file."""
+    url, items = recall_album(token)
+    refreshed = any(source_link_expired(it["url"]) for it in items)
+    if refreshed:
+        items = await asyncio.to_thread(refresh_album, token)
+    files: dict[int, bytes] = {}
+    failed: list[int] = []
+    too_big: list[int] = []
+    for start in range(0, len(items), 3):  # three downloads at a time keeps memory use low
+        numbers = range(start + 1, min(start + 3, len(items)) + 1)
+        got = await asyncio.gather(*(asyncio.to_thread(_fetch_original, items[n - 1]["url"]) for n in numbers))
+        if None in got and not refreshed:
+            refreshed = True
+            items = await asyncio.to_thread(refresh_album, token)
+            got = [
+                c if c is not None else await asyncio.to_thread(_fetch_original, items[n - 1]["url"])
+                for n, c in zip(numbers, got)
+            ]
+        for n, content in zip(numbers, got):
+            if content is None:
+                failed.append(n)
+            elif not content or sum(map(len, files.values())) + len(content) > MAX_UPLOAD_BYTES:
+                too_big.append(n)
+            else:
+                files[n] = content
+    notes = []
+    if failed:
+        notes.append(f"⚠️ Nomor {', '.join(map(str, failed))} gagal diambil.")
+    if too_big:
+        notes.append(f"⚠️ Nomor {', '.join(map(str, too_big))} tidak muat (batas 50 MB). Ambil satu-satu lewat 📥 Ambil foto ya.")
+    if not files:
+        await private_edit(bot, ref, "Text", text="\n".join(notes))
+        return
+    body = f"<p>📦 {len(files)} dari {len(items)} file asli</p>"
+    body += "".join(f'<tg-document src="tg://document?id=f{n}"/>' for n in files)
+    body += "".join(f"<p>{note}</p>" for note in notes)
+    await private_edit(
+        bot, ref, "Text",
+        rich_message={"html": body, "media": [{"id": f"f{n}", "media": {"type": "document", "media": f"attach://f{n}"}} for n in files]},
+        **{f"f{n}": InputFile(c, filename=_original_name(url, n, items[n - 1]["kind"], c)) for n, c in files.items()},
+    )
+
+
+async def open_album_picker(query, bot):
+    """'Ambil foto' under a carousel: show the person who pressed it, and nobody else, a one-photo preview
+    with arrows and a download button."""
+    _, token, action = query.data.split(":", 2)
+    album = recall_album(token)
+    if not album:
+        await query.answer("Albumnya sudah kedaluwarsa. Kirim ulang link-nya ya.", show_alert=True)
+        return
+    url, items = album
+    if action != "open":  # number buttons from an older version
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=query.message.chat.id, message_id=query.message.message_id, reply_markup=album_closed_markup(token))
+        except Exception as e:
+            log.debug("Could not reset the old album buttons: %s", e)
+    if action == "close":
+        await query.answer()
+        return
+    n = int(action) if action.isdigit() and 1 <= int(action) <= len(items) else 1
+    kind = items[n - 1]["kind"]
+    try:
+        ref = await private_send(
+            query, bot, "sendVideo" if kind == "video" else "sendPhoto",
+            reply_markup=album_picker_markup(token, items, n).to_dict(), **{kind: items[n - 1]["file_id"]},
+        )
+    except Exception as e:
+        log.warning("Could not open the album picker for %s: %s", url, e)
+        await query.answer("Gagal dibuka, coba pencet lagi ya.", show_alert=True)
+        return
+    await query.answer()
+    key = (ref.chat_id, ref.user_id)
+    previous = ALBUM_PICKERS.get(key)
+    ALBUM_PICKERS[key] = (ref, token)
+    if previous:
+        await private_delete(bot, previous[0])
+    if any(source_link_expired(it["url"]) for it in items):  # after sending: reading the post again can take too long
+        items = await asyncio.to_thread(refresh_album, token)
+        try:
+            await private_edit(bot, ref, "ReplyMarkup", reply_markup=album_picker_markup(token, items, n).to_dict())
+        except Exception as e:
+            log.debug("Could not renew the download link: %s", e)
+
+
+async def show_album_page(bot, ref: PrivateMessage, token: str, items: list[dict], n: int):
+    item = items[n - 1]
+    try:
+        await private_edit(
+            bot, ref, "Media", media={"type": item["kind"], "media": item["file_id"]},
+            reply_markup=album_picker_markup(token, items, n).to_dict(),
+        )
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            log.info("Could not turn the album page: %s", e)
+
+
+async def page_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/foto 5 jumps to photo 5 in the sender's own picker. Telegram hides the command itself from the others."""
+    message = update.effective_message
+    if not message or not message.from_user:
+        return
+    bot = context.bot
+    ref, token = ALBUM_PICKERS.get((message.chat.id, message.from_user.id), (None, None))
+    album = recall_album(token) if token else None
+    number = (context.args or [""])[0]
+    if not album:
+        text = "Pencet 📥 Ambil foto di albumnya dulu ya."
+    elif not re.fullmatch(r"[0-9]{1,6}", number):
+        text = f"Contoh: /foto 2 (1-{len(album[1])})"
+    elif int(number) > len(album[1]):
+        text = f"Mentok cuma {len(album[1])} jir"
+    elif int(number) == 0:
+        text = "Mulainya dari 1 jir"
+    else:
+        await show_album_page(bot, ref, token, album[1], int(number))
+        return
+    command_id = (message.api_kwargs or {}).get("ephemeral_message_id")
+    if not command_id:
+        warning = await message.reply_text(text)
+        await asyncio.sleep(8)
+        await _delete_quietly(warning)
+        return
+    sent = await bot.do_api_request("sendMessage", api_kwargs={
+        "chat_id": message.chat.id, "text": text,
+        "reply_parameters": {"ephemeral_message_id": command_id},
+        "ephemeral_message_parameters": {"receiver_user_id": message.from_user.id},
+    })
+    await asyncio.sleep(8)
+    await private_delete(bot, PrivateMessage(message.chat.id, message.from_user.id, sent.get("ephemeral_message_id"), sent["message_id"]))
+
+
+async def handle_picker_button(query, bot):
+    _, token, action, number = query.data.split(":", 3)
+    ref = private_ref(query)
+    key = (ref.chat_id, ref.user_id)
+    if not ref.ephemeral_id and query.message.chat.type != ChatType.PRIVATE:  # a picker from before they were private
+        await query.answer("Pencet 📥 Ambil foto lagi ya, sekarang cuma kamu yang lihat.")
+        await private_delete(bot, ref)
+        return
+    if action == "close":
+        await query.answer()
+        if key in ALBUM_PICKERS and ALBUM_PICKERS[key][0] == ref:
+            ALBUM_PICKERS.pop(key)
+        await private_delete(bot, ref)
+        return
+    album = recall_album(token)
+    if not album:
+        await query.answer("Albumnya sudah kedaluwarsa. Kirim ulang link-nya ya.", show_alert=True)
+        return
+    url, items = album
+    ALBUM_PICKERS[key] = (ref, token)
+    n = min(max(int(number), 1), len(items))
+    if action == "list":
+        await query.answer("Pilih nomornya")
+        try:
+            await private_edit(bot, ref, "ReplyMarkup", reply_markup=album_numbers_markup(token, items, n).to_dict())
+        except Exception as e:
+            log.info("Could not show the album numbers: %s", e)
+        return
+    if action not in ("get", "all"):
+        await query.answer()
+        await show_album_page(bot, ref, token, items, n)
+        return
+
+    job = (ref.user_id, token, 0 if action == "all" else n)
+    if job in ALBUM_IN_PROGRESS:
+        await query.answer("Masih disiapkan, tunggu ya.")
+        return
+    ALBUM_IN_PROGRESS.add(job)
+    what = f"{len(items)} file" if action == "all" else f"nomor {n}"
+    try:
+        await deliver_privately(
+            query, bot, f"⏳ Menyiapkan {what}...",
+            (lambda r: send_album_originals(bot, r, token)) if action == "all" else (lambda r: send_album_original(bot, r, token, n)),
+        )
+    finally:
+        ALBUM_IN_PROGRESS.discard(job)
+
+
+async def deliver_privately(query, bot, wait_text: str, deliver):
+    """Show wait_text to the person who pressed the button, then let deliver(ref) turn it into the result."""
+    try:
+        ref = await private_send(query, bot, "sendMessage", text=wait_text)
+    except Exception as e:
+        log.warning("Could not answer a button privately: %s", e)
+        await query.answer("Gagal, coba pencet lagi ya.", show_alert=True)
+        return
+    await query.answer()
+    try:
+        await deliver(ref)
+    except TimedOut:
+        log.warning("A private delivery timed out; Telegram may still finish it")
+    except Exception as e:
+        log.warning("A private delivery failed: %s", e)
+        try:
+            await private_edit(bot, ref, "Text", text="⚠️ Gagal diambil. Coba pencet lagi ya.")
+        except Exception as e2:
+            log.debug("Could not show the failure: %s", e2)
+
+
+HD_IN_PROGRESS: set[tuple[int, str]] = set()
+
+
+async def download_instagram_hd(shortcode: str, temp_dir: str, temp_id: str) -> str | None:
+    """Best Instagram video and sound joined without re-encoding. Cookies only when the public download fails."""
+    out = os.path.join(temp_dir, f"{temp_id}.mp4")
+    cmd = [
+        "yt-dlp", "--no-playlist", "--no-warnings", "--ies", "default,-generic",
+        "-f", "bv+ba/b", "-S", "res,br",
+        "--merge-output-format", "mp4", "--postprocessor-args", "ffmpeg:-c copy",
+        "-o", os.path.join(temp_dir, f"{temp_id}.%(ext)s"),
+    ]
+    link = f"https://www.instagram.com/reel/{shortcode}/"
+    for extra in ([], ["--cookies", COOKIES_FILE_PATH] if has_active_cookies() else None):
+        if extra is None:
+            break
+        proc = await run_ytdlp(cmd + extra + [link], timeout=90)
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            return out
+        log.warning("HD download failed for %s: %s", shortcode, proc.stderr.strip()[-200:])
+    return None
+
+
+async def send_hd_video(query, shortcode: str, bot):
+    job = (query.from_user.id, shortcode)
+    if job in HD_IN_PROGRESS:
+        await query.answer("Masih diproses, tunggu sebentar ya.")
+        return
+
+    async def deliver(ref: PrivateMessage):
+        temp_dir = get_fast_temp_dir()
+        temp_id = f"hd_{secrets.token_hex(6)}"
+        try:
+            os.makedirs(temp_dir, exist_ok=True)
+            path = await download_instagram_hd(shortcode, temp_dir, temp_id)
+            if not path:
+                await private_edit(bot, ref, "Text", text="⚠️ Versi HD-nya gagal diambil. Coba pencet lagi nanti ya.")
+                return
+            size = os.path.getsize(path)
+            if size > MAX_UPLOAD_BYTES:
+                await private_edit(bot, ref, "Text", text=f"⚠️ Versi HD-nya {size / 1048576:.0f} MB, lewat batas kirim bot (50 MB).")
+                return
+            w, h, dur, thumb = await asyncio.to_thread(extract_video_meta_and_thumb_file, path)
+            media = {"type": "video", "media": "attach://video", "supports_streaming": True}
+            media.update({k: v for k, v in (("width", w), ("height", h), ("duration", dur)) if v})
+            with open(path, "rb") as vf:
+                files = {"video": InputFile(vf, filename=f"{shortcode}.mp4")}
+            if thumb:
+                media["thumbnail"] = "attach://thumb"
+                files["thumb"] = InputFile(thumb, filename="thumb.jpg")
+            await private_edit(bot, ref, "Media", media=media, **files)
+            log.info("Sent HD video for %s (%sx%s, %.1f MB)", shortcode, w, h, size / 1048576)
+        finally:
+            for name in os.listdir(temp_dir) if os.path.isdir(temp_dir) else []:
+                if name.startswith(temp_id):
+                    try:
+                        os.remove(os.path.join(temp_dir, name))
+                    except OSError:
+                        pass
+
+    HD_IN_PROGRESS.add(job)
+    try:
+        await deliver_privately(query, bot, "⏳ Menyiapkan versi HD...", deliver)
+    finally:
+        HD_IN_PROGRESS.discard(job)
+
+
 async def send_original_photo(query, token: str, bot):
-    item = ORIGINAL_PHOTOS.pop(token, None)
+    item = ORIGINAL_PHOTOS.get(token)
     if not item:
         await query.answer("File aslinya sudah kedaluwarsa. Kirim ulang link-nya ya.", show_alert=True)
         return
-    await query.answer("Mengirim file asli...")
-    try:
-        r = await asyncio.to_thread(HTTP_SESSION.get, item["media_url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
-        if r.status_code != 200 or not r.content:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        head = r.content[:12]
-        ext = "png" if head.startswith(b"\x89PNG") else "webp" if head[8:12] == b"WEBP" else "gif" if head.startswith(b"GIF8") else "jpg"
-        await bot.send_document(
-            chat_id=query.message.chat.id,
-            document=r.content,
-            filename=f"{detect_platform_name(item['page_url'])}_{token}.{ext}",
-            reply_to_message_id=query.message.message_id,
-            read_timeout=120.0,
-            write_timeout=120.0,
-        )
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception as e:
-        log.warning("Sending original photo failed for %s: %s", item["page_url"], e)
-        ORIGINAL_PHOTOS[token] = item
+
+    async def deliver(ref: PrivateMessage):
+        content = await asyncio.to_thread(_fetch_original, item["media_url"])
+        if not content:
+            raise RuntimeError(f"original photo unavailable for {item['page_url']}")
+        name = _original_name(item["page_url"], 1, "photo", content)
+        await private_edit(
+            bot, ref, "Media", media={"type": "document", "media": "attach://file"}, file=InputFile(content, filename=name))
+
+    await deliver_privately(query, bot, "⏳ Menyiapkan file asli...", deliver)
 
 
 def _probe_audio_duration(file_path: str) -> float:
@@ -5455,7 +6000,7 @@ async def execute_pending_audio_download(session: dict, bot, status_msg=None):
         "--audio-quality", audio_quality,
         "-o", os.path.join(temp_dir, f"dl_{temp_id}.%(ext)s"),
     ]
-    if has_active_cookies() and site_of(clean_target_url) == "instagram":
+    if (info or {}).get("_used_cookies") and has_active_cookies():
         cmd_audio.extend(["--cookies", COOKIES_FILE_PATH])
     if site_of(clean_target_url) == "youtube":
         cmd_audio.extend(["--extractor-args", "youtube:player_client=default,ios"])
@@ -5678,7 +6223,7 @@ async def download_and_send_via_ytdlp(
         else:
             cmd_video.extend(["--concurrent-fragments", "4", "--http-chunk-size", "10M"])
             cmd_video.extend(get_aria2c_cmd_args())
-        if has_active_cookies() and is_ig:
+        if (info or {}).get("_used_cookies") and has_active_cookies():
             cmd_video.extend(["--cookies", COOKIES_FILE_PATH])
         cmd_video.extend(source_args)
 
@@ -5705,7 +6250,7 @@ async def download_and_send_via_ytdlp(
                 cmd_fallback.extend(["--extractor-args", "youtube:player_client=default,ios"])
             else:
                 cmd_fallback.extend(get_aria2c_cmd_args())
-            if has_active_cookies() and is_ig:
+            if (info or {}).get("_used_cookies") and has_active_cookies():
                 cmd_fallback.extend(["--cookies", COOKIES_FILE_PATH])
             cmd_fallback.extend(source_args)
             proc_fb = await run_ytdlp(cmd_fallback, timeout=60)
@@ -5749,7 +6294,7 @@ async def download_and_send_via_ytdlp(
                 cmd_audio.extend(["--extractor-args", "youtube:player_client=default,ios"])
             else:
                 cmd_audio.extend(get_aria2c_cmd_args())
-            if has_active_cookies() and is_ig:
+            if (info or {}).get("_used_cookies") and has_active_cookies():
                 cmd_audio.extend(["--cookies", COOKIES_FILE_PATH])
             cmd_audio.extend(source_args)
             proc_a = await run_ytdlp(cmd_audio, timeout=120)
@@ -6090,117 +6635,62 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                     "audio_duration_ms": info.get("audio_duration_ms"),
                 }
             else:
+                items = items[:ALBUM_LIMIT]
                 log.info("Sending album with %d media items for %s", len(items), url)
-                media_list = []
-                for idx, it in enumerate(items[:10]):
-                    relay_url = build_relay_url(it["url"], it["kind"])
-                    c = caption if idx == 0 else None
-                    pm = ParseMode.HTML if (idx == 0 and c) else None
-                    if it["kind"] == "photo":
-                        media_list.append(InputMediaPhoto(media=relay_url, caption=c, parse_mode=pm))
-                    else:
-                        media_list.append(InputMediaVideo(
-                            media=relay_url,
-                            caption=c,
-                            parse_mode=pm,
-                            supports_streaming=True,
-                        ))
-                try:
-                    sent_msgs = await message.reply_media_group(
-                        media=media_list,
-                        read_timeout=90.0,
-                        write_timeout=90.0,
-                    )
-                    cache_items = []
-                    for sm in sent_msgs:
-                        if sm.photo:
-                            cache_items.append({"kind": "photo", "file_id": sm.photo[-1].file_id})
-                        elif sm.video:
-                            cache_items.append({"kind": "video", "file_id": sm.video.file_id})
-                    cache_set_album(url, cache_items, caption, full_html)
-                    if full_html and cache_items:
-                        await send_rich_post(message, cache_items, full_html, url, replace_ids=[sm.message_id for sm in sent_msgs])
-                    log.info("Successfully sent and cached album for %s", url)
-                    if status_msg:
-                        try:
-                            await status_msg.delete()
-                        except Exception:
-                            pass
-                    if info.get("audio_url"):
-                        photo_urls = [it["url"] for it in items[:10] if it.get("kind") == "photo"]
-                        if photo_urls:
-                            await prompt_photo_music_conversion(url, photo_urls, info, message, caption)
-                except Exception as e:
-                    log.warning("reply_media_group with relay URLs failed for %s: %s (attempting buffer upload fallback)", url, e)
+                album_html = format_full_caption(info, url, always=True)
+                cache_items = await send_album_carousel(message, items, album_html, url, status_msg)
+                in_carousel = cache_items is not None
+                sent_count = len(cache_items or [])
+                if not in_carousel:
                     try:
-                        async def _fetch_album_item(idx: int, it: dict):
-                            fetch_url = it.get("url")
-                            def _sync_get():
-                                r_item = HTTP_SESSION.get(fetch_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-                                if r_item.status_code != 200:
-                                    r_item = HTTP_SESSION.get(build_relay_url(fetch_url, it["kind"]), timeout=15)
-                                return r_item
-                            r_item = await asyncio.to_thread(_sync_get)
-                            return idx, it, r_item
-
-                        fetched_items = await asyncio.gather(
-                            *[_fetch_album_item(idx, it) for idx, it in enumerate(items[:10])],
-                            return_exceptions=True,
-                        )
-                        buf_media_list = []
-                        for item_res in fetched_items:
-                            if isinstance(item_res, Exception):
-                                continue
-                            idx, it, r = item_res
-                            if r.status_code == 200 and r.content:
-                                c = caption if idx == 0 else None
-                                pm = ParseMode.HTML if (idx == 0 and c) else None
-                                buf = io.BytesIO(r.content)
-                                if it["kind"] == "photo":
-                                    buf.name = f"photo_{idx}.jpg"
-                                    buf_media_list.append(InputMediaPhoto(media=buf, caption=c, parse_mode=pm))
-                                else:
-                                    buf.name = f"video_{idx}.mp4"
-                                    buf_media_list.append(InputMediaVideo(media=buf, caption=c, parse_mode=pm, supports_streaming=True))
-                        if buf_media_list:
-                            if len(buf_media_list) == 1:
-                                single = buf_media_list[0]
-                                if isinstance(single, InputMediaPhoto):
-                                    sm = await message.reply_photo(photo=single.media, caption=single.caption, parse_mode=single.parse_mode)
-                                else:
-                                    sm = await message.reply_video(video=single.media, caption=single.caption, parse_mode=single.parse_mode, supports_streaming=True)
-                                sent_msgs = [sm]
-                            else:
-                                sent_msgs = await message.reply_media_group(media=buf_media_list)
-                            cache_items = []
-                            for sm in sent_msgs:
-                                if sm.photo:
-                                    cache_items.append({"kind": "photo", "file_id": sm.photo[-1].file_id})
-                                elif sm.video:
-                                    cache_items.append({"kind": "video", "file_id": sm.video.file_id})
-                            cache_set_album(url, cache_items, caption, full_html)
-                            if full_html and cache_items:
-                                await send_rich_post(message, cache_items, full_html, url, replace_ids=[sm.message_id for sm in sent_msgs])
-                            log.info("Successfully sent and cached album via buffer upload for %s", url)
-                            if status_msg:
-                                try:
-                                    await status_msg.delete()
-                                except Exception:
-                                    pass
-                            if info.get("audio_url"):
-                                photo_urls = [it["url"] for it in items[:10] if it.get("kind") == "photo"]
-                                if photo_urls:
-                                    await prompt_photo_music_conversion(url, photo_urls, info, message, caption)
-                            return
-                    except Exception as e2:
-                        log.error("Album buffer upload fallback failed for %s: %s", url, e2)
+                        sent_msgs = await send_album(message, items, caption)
+                    except Exception as e:
+                        log.error("Album failed for %s: %s", url, e)
                         err_msg = f"⚠️ Maaf, gagal memuat album media. Link asli: {url}"
                         if status_msg:
                             await status_msg.edit_text(err_msg)
                         else:
                             await message.reply_text(err_msg)
                         return
-                    return
+                    sent_count = len(sent_msgs)
+                    cache_items = []
+                    for sm in sent_msgs:
+                        if sm.photo:
+                            cache_items.append({"kind": "photo", "file_id": sm.photo[-1].file_id})
+                        elif sm.video:
+                            cache_items.append({"kind": "video", "file_id": sm.video.file_id})
+                complete = len(cache_items) == len(items) and all(x["file_id"] for x in cache_items)
+                if complete:  # never cache an incomplete album
+                    cache_set_album(url, [{"kind": x["kind"], "file_id": x["file_id"]} for x in cache_items], caption, album_html)
+                    remember_album(url, [{**it, "file_id": x["file_id"]} for it, x in zip(items, cache_items)])
+                if not in_carousel and len(cache_items) == sent_count:
+                    # The upload gave us file_ids; now show them as one carousel instead of loose photos
+                    in_carousel = bool(await send_rich_post(
+                        message, cache_items, album_html, url,
+                        status_msg=status_msg if complete else None,
+                        replace_ids=[sm.message_id for sm in sent_msgs],
+                        reply_markup=album_closed_markup(album_token(url)) if complete else None,
+                    ))
+                    status_used = in_carousel and complete
+                else:
+                    status_used = in_carousel
+                log.info("Successfully sent album (%d of %d items) for %s", sent_count, len(items), url)
+                if sent_count < len(items):
+                    note = f"⚠️ {len(items) - sent_count} dari {len(items)} media di album ini gagal dimuat. Link asli: {url}"
+                    if status_msg and not status_used:
+                        await status_msg.edit_text(note)
+                    else:
+                        await message.reply_text(note)
+                elif status_msg and not status_used:
+                    try:
+                        await status_msg.delete()
+                    except Exception:
+                        pass
+                if info.get("audio_url"):
+                    photo_urls = [it["url"] for it in items if it.get("kind") == "photo"]
+                    if photo_urls:
+                        await prompt_photo_music_conversion(url, photo_urls, info, message, caption)
+                return
 
         # 3. Handle Single Item (Animation / Video / Photo)
         platform = detect_platform_name(url)
@@ -6268,6 +6758,7 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                 height=height,
                 thumbnail_url=direct.get("thumbnail"),
                 status_msg_id=status_id,
+                filesize=filesize,
             )
             if cloud_res:
                 file_id = cloud_res.get("file_id", "")
@@ -6491,13 +6982,16 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
 
 
         if file_id:
-            cache_set(url, kind, file_id, caption, full_html)
+            hd = instagram_hd(info, url) if kind == "video" else None
+            cache_set(url, kind, file_id, caption, full_html, hd_side=hd[1] if hd else None)
             log.info("Successfully sent and cached media for %s (file_id=%s)", url, file_id)
             sent_id = (cloud_res or {}).get("message_id") or getattr(sent, "message_id", None)
             if full_html and sent_id:
                 sent_id = await send_rich_post(
                     message, [{"kind": kind, "file_id": file_id}], full_html, url, replace_ids=[sent_id]
                 ) or sent_id
+            if hd and sent_id:
+                spawn(attach_hd_button(context.bot, message.chat_id, sent_id, *hd))
             if kind == "photo" and ORIGINAL_BUTTON and sent_id:
                 spawn(attach_original_button(context.bot, message.chat_id, sent_id, direct["url"], url))
             if kind == "photo" and info.get("audio_url"):
@@ -6516,16 +7010,168 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                 pass
 
 
-async def send_rich_post(message, items: list[dict], full_html: str, url: str, status_msg=None, replace_ids=()) -> int | None:
-    """Show media with its full text as a Telegram rich message, reusing uploaded file_ids.
-    Edits status_msg when given, otherwise replies and then deletes replace_ids (the cut-off version).
+def album_chunks(items: list[dict]) -> list[list[dict]]:
+    """Split an album into groups of 2 to 10, which is what one Telegram media group accepts."""
+    chunks = [list(items[i:i + 10]) for i in range(0, len(items), 10)]
+    if len(chunks) > 1 and len(chunks[-1]) == 1:
+        chunks[-1].insert(0, chunks[-2].pop())
+    return chunks
+
+
+def album_media(media, kind: str, caption: str | None = None):
+    pm = ParseMode.HTML if caption else None
+    if kind == "photo":
+        return InputMediaPhoto(media=media, caption=caption, parse_mode=pm)
+    return InputMediaVideo(media=media, caption=caption, parse_mode=pm, supports_streaming=True)
+
+
+async def send_media_group(message, media: list) -> list:
+    """reply_media_group that waits once when Telegram asks to slow down (groups allow about 20 messages a minute)."""
+    for attempt in range(2):
+        try:
+            return list(await message.reply_media_group(media=media, read_timeout=90.0, write_timeout=90.0))
+        except RetryAfter as e:
+            wait = e.retry_after.total_seconds() if hasattr(e.retry_after, "total_seconds") else float(e.retry_after)
+            if attempt or wait > 60:
+                raise
+            log.info("Telegram asked to wait %.0fs before the next album part", wait)
+            await asyncio.sleep(wait + 1)
+
+
+async def upload_album_chunk(message, chunk: list[dict], caption: str | None) -> list:
+    """Download the items here and upload them, for groups Telegram could not fetch by URL."""
+    def fetch(it: dict) -> bytes | None:
+        for src in (it["url"], build_relay_url(it["url"], it["kind"])):
+            try:
+                r = HTTP_SESSION.get(src, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+                is_media = r.headers.get("Content-Type", "").startswith(("image/", "video/", "application/octet-stream"))
+                if r.status_code == 200 and r.content and is_media:
+                    return r.content
+            except requests.RequestException as e:
+                log.info("Album item download failed: %s", e)
+        return None
+
+    contents = await asyncio.gather(*[asyncio.to_thread(fetch, it) for it in chunk])
+    media = []
+    for it, content in zip(chunk, contents):
+        if content:
+            buf = io.BytesIO(content)
+            buf.name = f"item_{len(media)}.{'jpg' if it['kind'] == 'photo' else 'mp4'}"
+            media.append(album_media(buf, it["kind"], None if media else caption))
+    if not media:
+        raise RuntimeError("no album item could be downloaded")
+    if len(media) > 1:
+        return await send_media_group(message, media)
+    single = media[0]
+    kwargs = {"caption": single.caption, "parse_mode": single.parse_mode, "read_timeout": 90.0, "write_timeout": 90.0}
+    if isinstance(single, InputMediaPhoto):
+        return [await message.reply_photo(photo=single.media, **kwargs)]
+    return [await message.reply_video(video=single.media, supports_streaming=True, **kwargs)]
+
+
+async def send_album(message, items: list[dict], caption: str) -> list:
+    """Send every album item, 10 per media group, caption on the first. Raises only when nothing could be sent."""
+    sent, last_error = [], None
+    for chunk in album_chunks(items):
+        cap = None if sent else caption
+        try:
+            media = [album_media(build_relay_url(it["url"], it["kind"]), it["kind"], None if i else cap) for i, it in enumerate(chunk)]
+            sent += await send_media_group(message, media)
+        except Exception as e:
+            log.warning("Album part by URL failed (%s), uploading it instead", e)
+            try:
+                sent += await upload_album_chunk(message, chunk, cap)
+            except Exception as e2:
+                log.warning("Album part upload failed: %s", e2)
+                last_error = e2
+    if not sent:
+        raise last_error or RuntimeError("empty album")
+    return sent
+
+
+async def send_rich_post(message, items: list[dict], full_html: str, url: str, status_msg=None, replace_ids=(), reply_markup=None) -> int | None:
+    """Show media with its full text as a Telegram rich message, reusing uploaded file_ids; then delete replace_ids.
     Returns the message id, or None when Telegram refuses, so the normal version stays."""
+    result = await _send_rich(message, items, full_html, url, status_msg, reply_markup)
+    if not result:
+        return None
+    if replace_ids:
+        try:
+            await message.get_bot().delete_messages(chat_id=message.chat_id, message_ids=list(replace_ids))
+        except Exception as e:
+            log.warning("Could not delete the short-caption version of %s: %s", url, e)
+    return result["message_id"]
+
+
+def _load_album_item(item: dict) -> dict | None:
+    """Download one album item, with the size and poster that Telegram does not read from an uploaded video itself."""
+    content = _fetch_original(item["url"])
+    if content is None:
+        content = _fetch_original(build_relay_url(item["url"], item["kind"]))
+    if content is None:
+        return None
+    loaded = {"kind": item["kind"], "content": content, "extra": {}}
+    if item["kind"] == "video" and content:
+        folder = get_fast_temp_dir()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"album_{secrets.token_hex(6)}.mp4")
+        try:
+            with open(path, "wb") as f:
+                f.write(content)
+            w, h, dur, thumb = extract_video_meta_and_thumb_file(path)
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+        loaded["extra"] = {k: v for k, v in (("width", w), ("height", h), ("duration", dur)) if v}
+        loaded["extra"]["supports_streaming"] = True
+        loaded["thumb"] = thumb
+    return loaded
+
+
+async def send_album_carousel(message, items: list[dict], album_html: str, url: str, status_msg=None) -> list[dict] | None:
+    """Upload an album straight into one carousel, so no loose photos show up first.
+    Returns the sent items with their file_ids (fewer than items when some could not be loaded),
+    or None when it has to go the old way: too big for one upload, or refused by Telegram."""
+    gate = asyncio.Semaphore(6)
+
+    async def load(item: dict) -> dict | None:
+        async with gate:
+            return await asyncio.to_thread(_load_album_item, item)
+
+    loaded = await asyncio.gather(*(load(it) for it in items))
+    good = [(it, x) for it, x in zip(items, loaded) if x]
+    if len(good) < 2 or any(not x["content"] for _, x in good) or sum(len(x["content"]) for _, x in good) > MAX_UPLOAD_BYTES:
+        return None
+    media, uploads = [], {}
+    for i, (_, x) in enumerate(good):
+        extra = dict(x["extra"])
+        uploads[f"file{i}"] = InputFile(x["content"], filename=_original_name(url, i + 1, x["kind"], x["content"]))
+        if x.get("thumb"):
+            uploads[f"thumb{i}"] = InputFile(x["thumb"], filename=f"thumb{i}.jpg")
+            extra["thumbnail"] = f"attach://thumb{i}"
+        media.append({"kind": x["kind"], "file_id": f"attach://file{i}", "extra": extra})
+    markup = album_closed_markup(album_token(url)) if len(good) == len(items) else None
+    result = await _send_rich(message, media, album_html, url, status_msg, markup, uploads)
+    if not result:
+        return None
+    blocks = next((b["blocks"] for b in result["rich_message"]["blocks"] if b["type"] == "slideshow"), [])
+    sent = []
+    for (item, _), b in zip(good, blocks):
+        file = b["photo"][-1] if b["type"] == "photo" else b.get(b["type"]) or {}
+        sent.append({"url": item["url"], "kind": item["kind"], "file_id": file.get("file_id")})
+    return sent
+
+
+async def _send_rich(message, items: list[dict], full_html: str, url: str, status_msg=None, reply_markup=None, uploads=None) -> dict | None:
+    """Several items become a carousel. Edits status_msg when given, otherwise replies."""
     tags, media = [], []
-    for i, it in enumerate(items[:10]):
+    for i, it in enumerate(items[:ALBUM_LIMIT]):
         tags.append(f'<img src="tg://photo?id=m{i}"/>' if it["kind"] == "photo" else f'<video src="tg://video?id=m{i}"></video>')
-        media.append({"id": f"m{i}", "media": {"type": it["kind"], "media": it["file_id"]}})
-    block = tags[0] if len(tags) == 1 else f"<tg-collage>{''.join(tags)}</tg-collage>"
-    api_kwargs = {"chat_id": message.chat_id, "rich_message": {"html": block + full_html, "media": media}}
+        media.append({"id": f"m{i}", "media": {"type": it["kind"], "media": it["file_id"], **it.get("extra", {})}})
+    block = tags[0] if len(tags) == 1 else f"<tg-slideshow>{''.join(tags)}</tg-slideshow>"
+    api_kwargs = {"chat_id": message.chat_id, "rich_message": {"html": block + full_html, "media": media}, **(uploads or {})}
+    if reply_markup:
+        api_kwargs["reply_markup"] = reply_markup.to_dict()
     if status_msg:
         method = "editMessageText"
         api_kwargs["message_id"] = status_msg.message_id
@@ -6537,24 +7183,22 @@ async def send_rich_post(message, items: list[dict], full_html: str, url: str, s
     bot = message.get_bot()
     try:
         # python-telegram-bot has no wrapper for rich messages yet
-        result = await bot.do_api_request(method, api_kwargs=api_kwargs, read_timeout=60.0)
+        result = await bot.do_api_request(
+            method, api_kwargs=api_kwargs, read_timeout=120.0 if uploads else 60.0, write_timeout=120.0)
     except Exception as e:
-        log.warning("Full-text rich message failed for %s, keeping the short caption: %s", url, e)
+        log.warning("Rich message failed for %s, using the normal version: %s", url, e)
         return None
-    if replace_ids:
-        try:
-            await bot.delete_messages(chat_id=message.chat_id, message_ids=list(replace_ids))
-        except Exception as e:
-            log.warning("Could not delete the short-caption version of %s: %s", url, e)
-    log.info("Sent full text as rich message for %s", url)
-    return result["message_id"]
+    log.info("Sent rich message for %s", url)
+    return result
 
 
 async def resend_cached(cached: dict, message, url: str, status_msg=None) -> bool:
     """Send from cache. Returns False when Telegram rejects the cached file, so the caller fetches it again."""
     try:
         caption = cached.get("caption")
-        
+        m_sc = IG_SHORTCODE_RE.search(url)
+        hd = (m_sc.group(1), cached["hd_side"]) if m_sc and cached.get("hd_side") else None
+
         if cached["kind"] == "text":
             no_prev = get_no_preview_kwargs()
             if status_msg:
@@ -6574,19 +7218,20 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None) -> boo
 
         if cached.get("full_html"):
             items = cached["items"] if cached["kind"] == "album" else [cached]
-            if await send_rich_post(message, items, cached["full_html"], url, status_msg=status_msg):
+            markup = None
+            if cached["kind"] == "album" and recall_album(album_token(url)):
+                markup = album_closed_markup(album_token(url))
+            rich_id = await send_rich_post(message, items, cached["full_html"], url, status_msg=status_msg, reply_markup=markup)
+            if rich_id:
+                if hd:
+                    spawn(attach_hd_button(message.get_bot(), message.chat_id, rich_id, *hd))
                 return True
 
         if cached["kind"] == "album":
-            media_list = []
-            for idx, it in enumerate(cached["items"][:10]):
-                c = caption if idx == 0 else None
-                pm = ParseMode.HTML if (idx == 0 and c) else None
-                if it["kind"] == "photo":
-                    media_list.append(InputMediaPhoto(media=it["file_id"], caption=c, parse_mode=pm))
-                else:
-                    media_list.append(InputMediaVideo(media=it["file_id"], caption=c, parse_mode=pm, supports_streaming=True))
-            await message.reply_media_group(media=media_list)
+            for n, chunk in enumerate(album_chunks(cached["items"])):
+                await send_media_group(message, [
+                    album_media(it["file_id"], it["kind"], caption if n == idx == 0 else None) for idx, it in enumerate(chunk)
+                ])
             if status_msg:
                 try:
                     await status_msg.delete()
@@ -6605,7 +7250,8 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None) -> boo
                     was_edited = True
                 elif cached["kind"] == "video":
                     await status_msg.edit_media(
-                        media=InputMediaVideo(media=cached["file_id"], caption=caption, parse_mode=ParseMode.HTML if caption else None, supports_streaming=True)
+                        media=InputMediaVideo(media=cached["file_id"], caption=caption, parse_mode=ParseMode.HTML if caption else None, supports_streaming=True),
+                        reply_markup=hd_markup(*hd) if hd else None,
                     )
                     was_edited = True
                 elif cached["kind"] == "audio":
@@ -6634,6 +7280,7 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None) -> boo
                     caption=caption,
                     parse_mode=ParseMode.HTML if caption else None,
                     supports_streaming=True,
+                    reply_markup=hd_markup(*hd) if hd else None,
                 )
             elif cached["kind"] == "audio":
                 await message.reply_audio(
@@ -6715,6 +7362,8 @@ async def post_init(application: Application):
     """Set bot commands list on Telegram."""
     commands = [
         BotCommand("start", "Mulai & Tampilkan Menu Utama"),
+        # Hidden from the rest of the group, so jumping to a photo does not fill the chat
+        BotCommand("foto", "Lompat ke foto nomor sekian, contoh: /foto 2", api_kwargs={"is_ephemeral": True}),
         BotCommand("aimodels", "Lihat Model AI Terbaru (Gemini, Claude, ChatGPT)"),
         BotCommand("checkai", "Cek Update Model AI Sekarang"),
         BotCommand("cookies", "Status Cookies"),
@@ -6804,6 +7453,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", start_command))
     app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("foto", page_command, block=False))
     app.add_handler(CommandHandler("purgecache", purge_cache_command))
     app.add_handler(CommandHandler("allow", allow_command))
     app.add_handler(CommandHandler("allowgroup", allow_command))
