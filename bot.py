@@ -10,6 +10,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -23,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime
 from functools import lru_cache
 from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
@@ -66,7 +68,7 @@ def get_no_preview_kwargs() -> dict:
     return {"disable_web_page_preview": True}
 
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.error import BadRequest, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -445,6 +447,25 @@ def init_db():
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_known_ai_models_provider ON known_ai_models(provider, created_timestamp)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS quake_places (
+            chat_id INTEGER PRIMARY KEY,
+            place TEXT NOT NULL,
+            lat REAL NOT NULL,
+            lon REAL NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS quake_alerts (
+            chat_id INTEGER NOT NULL,
+            quake_time REAL NOT NULL,
+            lat REAL NOT NULL,
+            lon REAL NOT NULL,
+            message_id INTEGER,
+            text TEXT NOT NULL,
+            PRIMARY KEY (chat_id, quake_time, lat, lon)
+        )"""
+    )
     conn.execute(
         """CREATE TABLE IF NOT EXISTS short_links (
             url TEXT PRIMARY KEY,
@@ -884,6 +905,7 @@ def purge_old_cache(days: int = CACHE_RETENTION_DAYS) -> int:
             else:
                 cursor = conn.execute("DELETE FROM cache WHERE created_at < ?", (cutoff,))
             deleted_count = cursor.rowcount
+            conn.execute("DELETE FROM quake_alerts WHERE quake_time < ?", (time.time() - 7 * 86400,))
             for table in ("album_items", "short_links"):
                 conn.execute(f"DELETE FROM {table} WHERE created_at < ?", (time.time() - CACHE_RETENTION_DAYS * 86400,))
         conn.close()
@@ -7531,6 +7553,250 @@ async def sticker_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("⚠️ Gagal bikin stikernya, coba lagi sebentar ya.")
 
 
+# ---------------------------------------------------------------------------
+# Earthquakes (BMKG open data)
+# ---------------------------------------------------------------------------
+
+BMKG_LATEST = "https://www.bmkg.go.id/publik/gempa"  # the latest M5+ quake, with tsunami status
+BMKG_FELT = "https://www.bmkg.go.id/publik/gempa/dirasakan"  # quakes people felt, small ones too
+QUAKE_CHECK_SECONDS = 60
+QUAKE_MAX_AGE = 3600  # older quakes are never announced, e.g. after the bot was off
+# (below this magnitude, distance in km that still counts as near)
+QUAKE_RADIUS = ((4, 50), (5, 100), (6, 250), (7, 500), (99, 1000))
+
+
+class Quake(NamedTuple):
+    time: float
+    lat: float
+    lon: float
+    magnitude: float
+    depth: str
+    clock: str
+    region: str
+    tsunami: str
+    felt: str
+    shakemap: str
+
+
+def parse_quake(raw: dict) -> Quake | None:
+    try:
+        lat, lon = (float(x) for x in raw["Coordinates"].split(","))
+        return Quake(
+            datetime.fromisoformat(raw["DateTime"]).timestamp(), lat, lon, float(raw["Magnitude"]), raw.get("Kedalaman") or "?",
+            f"{raw.get('Tanggal', '')}, {raw.get('Jam', '')}", raw.get("Wilayah") or "?", raw.get("Potensi") or "",
+            raw.get("Dirasakan") or "", raw.get("Shakemap") or "")
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        log.warning("Unreadable BMKG quake %s: %s", str(raw)[:200], e)
+        return None
+
+
+def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    a, b = math.radians(lat1), math.radians(lat2)
+    h = math.sin((b - a) / 2) ** 2 + math.cos(a) * math.cos(b) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+    return 12742 * math.asin(math.sqrt(h))
+
+
+def same_quake(a_time, a_lat, a_lon, b_time, b_lat, b_lon) -> bool:
+    """BMKG corrects time and position a little after the first report."""
+    return abs(a_time - b_time) <= 90 and distance_km(a_lat, a_lon, b_lat, b_lon) <= 100
+
+
+def fetch_quakes() -> list[Quake]:
+    """Latest quakes, newest first. A quake that is in both feeds comes back once, with the details of both."""
+    quakes: list[Quake] = []
+    errors = []
+    for url in (BMKG_LATEST, BMKG_FELT):
+        try:
+            resp = HTTP_SESSION.get(url, timeout=10)
+            resp.raise_for_status()
+            rows = resp.json()["Infogempa"]["gempa"]
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            errors.append(e)  # one feed is enough to go on
+            continue
+        for q in filter(None, map(parse_quake, rows if isinstance(rows, list) else [rows])):
+            for i, known in enumerate(quakes):
+                if same_quake(*known[:3], *q[:3]):
+                    quakes[i] = known._replace(**{f: getattr(known, f) or getattr(q, f) for f in ("tsunami", "felt", "shakemap")})
+                    break
+            else:
+                quakes.append(q)
+    if len(errors) == 2:
+        raise errors[0]
+    return sorted(quakes, key=lambda q: -q.time)
+
+
+def tsunami_warning(q: Quake) -> bool:
+    text = q.tsunami.lower()
+    return "tsunami" in text and "tidak berpotensi" not in text and "berakhir" not in text
+
+
+def felt_in(q: Quake, place: str) -> bool:
+    return bool(re.search(rf"\b{re.escape(place)}\b", q.felt, re.I))
+
+
+def quake_is_near(q: Quake, place: str, lat: float, lon: float) -> bool:
+    radius = next(km for below, km in QUAKE_RADIUS if q.magnitude < below)
+    return tsunami_warning(q) or felt_in(q, place) or distance_km(q.lat, q.lon, lat, lon) <= radius
+
+
+def format_quake(q: Quake, place: tuple[str, float, float] | None = None) -> str:
+    e = html.escape
+    lines = [f"🌏 <b>Gempa M{q.magnitude:.1f}</b>", e(q.region), "", f"🕒 {e(q.clock)}", f"📏 Kedalaman {e(q.depth)}"]
+    if tsunami_warning(q):
+        lines.insert(0, f"🚨 <b>{e(q.tsunami.upper())}</b>\nIkuti arahan BMKG dan petugas setempat.\n")
+    elif q.tsunami:
+        lines.append(f"🌊 {e(q.tsunami)}")
+    if place:
+        lines.append(f"📍 Sekitar {distance_km(q.lat, q.lon, place[1], place[2]):.0f} km dari {e(place[0])}")
+    if q.felt:
+        felt = q.felt if len(q.felt) <= 600 else q.felt[:600].rsplit(",", 1)[0] + ", dan lainnya"
+        lines.append(f"\n<b>Dirasakan (skala MMI)</b>\n{e(felt.strip(' ,'))}")
+    lines.append(f'\n<a href="https://www.google.com/maps?q={q.lat},{q.lon}">Lihat di peta</a> · Sumber: BMKG')
+    return "\n".join(lines)
+
+
+def quake_preview(q: Quake) -> dict:
+    """Show BMKG's shake map above the text when there is one."""
+    if NO_LINK_PREVIEW is None or not re.fullmatch(r"[\w.-]+\.jpg", q.shakemap):
+        return get_no_preview_kwargs()
+    return {"link_preview_options": LinkPreviewOptions(
+        url=f"https://static.bmkg.go.id/{q.shakemap}", prefer_large_media=True, show_above_text=True)}
+
+
+def find_place(name: str) -> tuple[str, str, float, float] | None:
+    """(short name, full name, lat, lon) of an Indonesian town. Only the typed name is sent to the lookup."""
+    resp = HTTP_SESSION.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": name, "count": 10, "language": "id", "countryCode": "ID"}, timeout=10)
+    resp.raise_for_status()
+    found = [r for r in resp.json().get("results") or [] if r.get("country_code") == "ID"]
+    if not found:
+        return None
+    best = max(found, key=lambda r: r.get("population") or 0)
+    short = re.sub(r"^(?:Kabupaten|Kota|DI) ", "", best["name"])
+    region = best.get("admin1") or ""
+    return short, f"{short}, {region}" if region and region != short else short, best["latitude"], best["longitude"]
+
+
+async def announce_quakes(bot, quakes: list[Quake]):
+    """Tell every chat about new quakes near its town; add the felt reports to that message when they come in."""
+    now = time.time()
+    fresh = [q for q in quakes if now - q.time <= QUAKE_MAX_AGE]
+    for chat_id, place, lat, lon in DB.execute("SELECT chat_id, place, lat, lon FROM quake_places").fetchall() if fresh else ():
+        if chat_id < 0 and not is_chat_allowed(chat_id, ChatType.SUPERGROUP):
+            continue
+        told = DB.execute(
+            "SELECT quake_time, lat, lon, message_id, text FROM quake_alerts WHERE chat_id = ? AND quake_time > ?",
+            (chat_id, now - 2 * QUAKE_MAX_AGE)).fetchall()
+        for q in reversed(fresh):
+            text = format_quake(q, (place, lat, lon))
+            known = next((t for t in told if same_quake(*t[:3], *q[:3])), None)
+            try:
+                if known:
+                    # Once a newer quake takes its place, BMKG only lists this one without the tsunami status: keep what was said.
+                    if known[4] == text or not known[3] or not q.tsunami and re.search("[🚨🌊]", known[4]):
+                        continue
+                    # An upgrade to a tsunami warning must ring, so it is a new message instead of an edit.
+                    if tsunami_warning(q) and "🚨" not in known[4]:
+                        sent = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, **quake_preview(q))
+                        message_id = sent.message_id
+                    else:
+                        message_id = known[3]
+                        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML, **quake_preview(q))
+                    DB.execute(
+                        "UPDATE quake_alerts SET message_id = ?, text = ? WHERE chat_id = ? AND quake_time = ? AND lat = ? AND lon = ?",
+                        (message_id, text, chat_id, *known[:3]))
+                elif quake_is_near(q, place, lat, lon):
+                    sent = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, **quake_preview(q))
+                    DB.execute("INSERT OR REPLACE INTO quake_alerts VALUES (?, ?, ?, ?, ?, ?)", (chat_id, *q[:3], sent.message_id, text))
+                    log.info("Quake M%.1f announced in %s", q.magnitude, chat_id)
+                DB.commit()
+            except Forbidden:
+                log.info("Quake alerts off for %s: the bot can no longer write there", chat_id)
+                DB.execute("DELETE FROM quake_places WHERE chat_id = ?", (chat_id,))
+                DB.commit()
+                break
+            except Exception as e:
+                log.warning("Quake alert for %s failed: %s", chat_id, e)
+
+
+async def quake_watcher_task(bot):
+    failing = False
+    while True:
+        try:
+            if DB.execute("SELECT 1 FROM quake_places LIMIT 1").fetchone():
+                await announce_quakes(bot, await asyncio.to_thread(fetch_quakes))
+                if failing:
+                    log.info("BMKG is reachable again")
+                failing = False
+        except Exception as e:
+            if not failing:
+                log.warning("Could not check BMKG for quakes, trying again every minute: %s", e)
+            failing = True
+        await asyncio.sleep(QUAKE_CHECK_SECONDS)
+
+
+async def can_change_chat_settings(message, user) -> bool:
+    """The owner, or an admin of this group (also when posting anonymously as the group)."""
+    if is_owner(user) or (message.sender_chat and message.sender_chat.id == message.chat_id):
+        return True
+    try:
+        return (await message.chat.get_member(user.id)).status in ("administrator", "creator")
+    except Exception as e:
+        log.info("Could not check admin rights: %s", e)
+        return False
+
+
+async def quake_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/gempa: the latest quakes. /gempa <kota>: alerts for this chat. /gempa mati: stop them."""
+    message, user = update.effective_message, update.effective_user
+    if not message or not user or not is_chat_allowed(message.chat_id, message.chat.type):
+        return
+    arg = " ".join(context.args or []).strip()[:60]
+    row = DB.execute("SELECT place, lat, lon FROM quake_places WHERE chat_id = ?", (message.chat_id,)).fetchone()
+
+    if arg:
+        if not await can_change_chat_settings(message, user):
+            await message.reply_text("Yang bisa atur info gempa cuma admin grup. Kalau mau lihat gempa terbaru, ketik /gempa aja.")
+            return
+        if arg.lower() in ("mati", "off", "stop"):
+            DB.execute("DELETE FROM quake_places WHERE chat_id = ?", (message.chat_id,))
+            DB.commit()
+            await message.reply_text("🔕 Info gempa otomatis dimatikan." if row else "Info gempa otomatis memang belum nyala.")
+            return
+        try:
+            found = await asyncio.to_thread(find_place, arg)
+        except Exception as e:
+            log.warning("Town lookup failed: %s", e)
+            await message.reply_text("⚠️ Pencarian kotanya lagi bermasalah, coba lagi sebentar ya.")
+            return
+        if not found:
+            await message.reply_text("Kotanya nggak ketemu. Coba nama kota atau kabupaten, contoh: /gempa Malang")
+            return
+        short, full, lat, lon = found
+        DB.execute("INSERT OR REPLACE INTO quake_places VALUES (?, ?, ?, ?)", (message.chat_id, short, lat, lon))
+        DB.commit()
+        await message.reply_text(
+            f"✅ Info gempa nyala untuk <b>{html.escape(full)}</b>.\n\n"
+            "Bot kasih tahu kalau ada gempa di dekat situ, dirasakan di situ, atau berpotensi tsunami. "
+            "Infonya muncul setelah BMKG merilis datanya, jadi ini <b>bukan peringatan dini</b>.\n\nMatikan: /gempa mati",
+            parse_mode=ParseMode.HTML)
+        return
+
+    try:
+        quakes = await asyncio.to_thread(fetch_quakes)
+    except Exception as e:
+        log.warning("BMKG lookup failed: %s", e)
+        quakes = []
+    if not quakes:
+        await message.reply_text("⚠️ Data BMKG lagi nggak bisa dibuka, coba lagi sebentar ya.")
+        return
+    others = "\n".join(f"• M{q.magnitude:.1f} {html.escape(q.region)} ({html.escape(q.clock)})" for q in quakes[1:4])
+    hint = f"🔔 Info otomatis nyala untuk {html.escape(row[0])}" if row else "🔔 Mau dikabari otomatis? Ketik /gempa nama kota"
+    await message.reply_text(
+        f"{format_quake(quakes[0], row)}\n\n<b>Sebelumnya</b>\n{others}\n\n{hint}", parse_mode=ParseMode.HTML, **quake_preview(quakes[0]))
+
+
 async def periodic_maintenance_task():
     """Daily background maintenance: purge cache older than 60 days and clean orphan temp files."""
     while True:
@@ -7584,6 +7850,7 @@ async def post_init(application: Application):
         # Hidden from the rest of the group, so jumping to a photo does not fill the chat
         BotCommand("foto", "Lompat ke foto nomor sekian, contoh: /foto 2", api_kwargs={"is_ephemeral": True}),
         BotCommand("stiker", "Balas foto atau video untuk dijadikan stiker"),
+        BotCommand("gempa", "Info gempa terbaru dari BMKG"),
         BotCommand("aimodels", "Lihat Model AI Terbaru (Gemini, Claude, ChatGPT)"),
         BotCommand("checkai", "Cek Update Model AI Sekarang"),
         BotCommand("cookies", "Status Cookies"),
@@ -7597,6 +7864,7 @@ async def post_init(application: Application):
         log.warning("Failed to set bot commands: %s", e)
 
     spawn(upgrade_cache_keys())
+    spawn(quake_watcher_task(application.bot))
 
     # Launch background tasks with strong references to prevent Python 3.11 GC reaping
     global BACKGROUND_TASKS
@@ -7678,6 +7946,7 @@ def main():
     app.add_handler(CommandHandler("foto", page_command, block=False))
     app.add_handler(CommandHandler(["stiker", "sticker"], sticker_command, block=False))
     app.add_handler(MessageHandler(filters.CaptionRegex(r"(?i)^/stic?ker(?:@\w+)?(?:\s|$)"), sticker_command, block=False))
+    app.add_handler(CommandHandler("gempa", quake_command, block=False))
     app.add_handler(CommandHandler("purgecache", purge_cache_command))
     app.add_handler(CommandHandler("allow", allow_command))
     app.add_handler(CommandHandler("allowgroup", allow_command))
