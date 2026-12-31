@@ -199,7 +199,8 @@ export default {
       }
 
       const reqSecret = request.headers.get("x-gateway-secret") || body.secret || body.token;
-      if (reqSecret !== clientSecret && reqSecret !== (env.RELAY_TOKEN || env.WORKER_TOKEN || "REMOVED")) {
+      const relayToken = env.RELAY_TOKEN || env.WORKER_TOKEN;
+      if (!reqSecret || (reqSecret !== clientSecret && reqSecret !== relayToken)) {
         return new Response(JSON.stringify({ ok: false, description: "Unauthorized" }), { status: 401 });
       }
 
@@ -350,8 +351,8 @@ export default {
     }
 
     const token = url.searchParams.get("token");
-    const expectedToken = env.RELAY_TOKEN || env.WORKER_TOKEN || "REMOVED";
-    if (expectedToken && token !== expectedToken) {
+    const expectedToken = env.RELAY_TOKEN || env.WORKER_TOKEN;
+    if (!expectedToken || token !== expectedToken) {
       return new Response("Unauthorized", { status: 401 });
     }
 

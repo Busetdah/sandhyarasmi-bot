@@ -3796,7 +3796,7 @@ async def cloud_upload_via_worker(
     else:
         timeout = 15 if kind == "photo" or filesize else 20
 
-    secret = WORKER_TOKEN or "REMOVED"
+    secret = WORKER_TOKEN
     tg_base = os.environ.get("TELEGRAM_API_BASE_URL", "").strip()
     if "/bot" in tg_base:
         secret_part = tg_base.split("/bot")[-1].strip("/")
