@@ -446,6 +446,13 @@ def init_db():
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_known_ai_models_provider ON known_ai_models(provider, created_timestamp)")
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS short_links (
+            url TEXT PRIMARY KEY,
+            target TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS album_items (
             token TEXT PRIMARY KEY,
             url TEXT NOT NULL,
@@ -472,7 +479,9 @@ def init_db():
     except sqlite3.OperationalError:
         pass
     try:
-        conn.execute("DELETE FROM cache WHERE (kind IN ('photo', 'text') AND (url LIKE 'tiktok:%' OR url LIKE 'facebook:%')) OR url LIKE 'http%' AND (url LIKE '%aoBSCdEOKx4%' OR caption NOT LIKE '%<blockquote>%' OR caption LIKE '%expandable%' OR url LIKE '%DeIwpiiRz9D%' OR caption LIKE '%...' OR url LIKE '%threads.%' OR url LIKE '%/share/%' OR (url LIKE '%tiktok.%' AND kind IN ('photo', 'text')) OR (kind = 'text' AND (url LIKE '%/vt.%' OR url LIKE '%/vm.%' OR url LIKE '%tiktok.com%')) OR (kind IN ('text', 'photo') AND (url LIKE '%facebook.com%' OR url LIKE '%fb.watch%')) OR (kind = 'video' AND (url LIKE '%youtu%')) OR (kind = 'photo' AND url LIKE '%instagram.com%' AND url LIKE '%img_index%'))")
+        # Only for databases from before version 7: at every start it would also throw away good rows.
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 7:
+            conn.execute("DELETE FROM cache WHERE (kind IN ('photo', 'text') AND (url LIKE 'tiktok:%' OR url LIKE 'facebook:%')) OR url LIKE 'http%' AND (url LIKE '%aoBSCdEOKx4%' OR caption NOT LIKE '%<blockquote>%' OR caption LIKE '%expandable%' OR url LIKE '%DeIwpiiRz9D%' OR caption LIKE '%...' OR url LIKE '%threads.%' OR url LIKE '%/share/%' OR (url LIKE '%tiktok.%' AND kind IN ('photo', 'text')) OR (kind = 'text' AND (url LIKE '%/vt.%' OR url LIKE '%/vm.%' OR url LIKE '%tiktok.com%')) OR (kind IN ('text', 'photo') AND (url LIKE '%facebook.com%' OR url LIKE '%fb.watch%')) OR (kind = 'video' AND (url LIKE '%youtu%')) OR (kind = 'photo' AND url LIKE '%instagram.com%' AND url LIKE '%img_index%'))")
     except Exception as e:
         log.warning("Failed to purge stale threads/tiktok/caption cache: %s", e)
     try:
@@ -686,41 +695,116 @@ POST_ID_PATTERNS = {
     "tiktok": r"/(?:video|photo)/(\d+)",
     "instagram": r"(?<!/share)/(?:p|reels?|tv)/(?!audio/)([A-Za-z0-9_-]+)",
     "twitter": r"/status/(\d+)",
-    "threads": r"/post/([A-Za-z0-9_-]+)",
+    "threads": r"/(?:post|t)/([A-Za-z0-9_-]+)",
     "reddit": r"/comments/([a-z0-9]+)(?:/[^/?#]*)?/?(?:[?#]|$)",
     "pinterest": r"/pin/(\d+)",
     "facebook": r"/reel/(\d+)|/videos/(?:[^/?#]+/)?(\d+)|/watch/?\?(?:[^#]*&)?v=(\d+)",
     "youtube": r"youtu\.be/([\w-]{11})|/(?:shorts|live)/([\w-]{11})|/watch\?(?:[^#]*&)?v=([\w-]{11})",
 }
-TIKTOK_SHORT_LINKS: dict[str, str] = {}
+# Links that say nothing about the post behind them. Every share of the same post creates a new one.
+SHORT_LINK_RE = re.compile(
+    r"//(?:v[tm]\.tiktok\.com/|(?:www\.|m\.)?tiktok\.com/t/|(?:www\.)?threads\.(?:com|net)/share/|(?:www\.)?instagram\.com/share/"
+    r"|(?:\w+\.)?reddit\.com/(?:r|u|user)/[^/]+/s/|redd\.it/|pin\.it/|(?:\w+\.)?facebook\.com/share/|fb\.watch/)", re.I)
+# short link -> full link, also kept in the database
+SHORT_LINKS: dict[str, str] = {
+    url: target for url, target in DB.execute("SELECT url, target FROM short_links ORDER BY created_at DESC LIMIT 5000")
+}
+
+
+def _short_link_id(url: str) -> str:
+    return url.split("?")[0].split("#")[0].rstrip("/")
+
+
+def _post_id(url: str) -> str | None:
+    site = site_of(url)
+    m = re.search(POST_ID_PATTERNS[site], url) if site else None
+    return f"{site}:{next(g for g in m.groups() if g)}" if m else None
+
+
+def resolve_short_link(url: str) -> str | None:
+    """The full link behind a short or share link, or None. Remembered once it leads to a known kind of post."""
+    if not SHORT_LINK_RE.search(url):
+        return None
+    known = SHORT_LINKS.get(_short_link_id(url))
+    if known:
+        return known
+    target = url
+    try:
+        for _ in range(4):
+            with HTTP_SESSION.get(
+                target, allow_redirects=False, stream=True, timeout=5,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            ) as r:
+                location = r.headers.get("Location")
+            if not location:
+                break
+            target = urljoin(target, location)
+            if _post_id(target):
+                if site_of(target) != "facebook":  # the rest is tracking; Facebook can keep the video id there
+                    target = target.split("?")[0]
+                SHORT_LINKS[_short_link_id(url)] = target
+                log.info("Resolved short link %s -> %s", url, target)
+                return target
+    except requests.RequestException as e:
+        log.debug("Short link redirect error for %s: %s", url, e)
+    return target if target != url else None
+
+
+def save_short_link(url: str):
+    target = SHORT_LINKS.get(_short_link_id(url))
+    if target:
+        DB.execute(
+            "INSERT OR REPLACE INTO short_links (url, target, created_at) VALUES (?, ?, ?)", (_short_link_id(url), target, time.time()))
+        DB.commit()
 
 
 def resolve_tiktok_short(url: str) -> str | None:
-    """Return the full URL behind a vt/vm/t TikTok link. Remembered, because every share creates a new short link."""
-    if url in TIKTOK_SHORT_LINKS:
-        return TIKTOK_SHORT_LINKS[url]
-    if not any(k in url.lower() for k in ("vt.tiktok.com", "vm.tiktok.com", "tiktok.com/t/")):
-        return None
-    try:
-        r = HTTP_SESSION.get(url, allow_redirects=False, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, timeout=10)
-        loc = r.headers.get("Location")
-        if loc:
-            if len(TIKTOK_SHORT_LINKS) > 2000:
-                TIKTOK_SHORT_LINKS.clear()
-            TIKTOK_SHORT_LINKS[url] = urljoin(url, loc)
-            log.info("Resolved TikTok shortlink via 301 Location: %s -> %s", url, loc)
-            return TIKTOK_SHORT_LINKS[url]
-    except requests.RequestException as e:
-        log.debug("TikTok shortlink redirect error for %s: %s", url, e)
-    return None
+    """Return the full URL behind a vt/vm/t TikTok link."""
+    return resolve_short_link(url) if "tiktok.com" in url.lower() else None
 
 
 def cache_key(url: str) -> str:
     """Same post, same key: ignores ?igsh=, ?si=, m./www. and short links. Unknown URL shapes stay as they are."""
-    full = TIKTOK_SHORT_LINKS.get(url, url)
-    site = site_of(full)
-    m = re.search(POST_ID_PATTERNS[site], full) if site else None
-    return f"{site}:{next(g for g in m.groups() if g)}" if m else url
+    if SHORT_LINK_RE.search(url):
+        short = _short_link_id(url)
+        return _post_id(SHORT_LINKS.get(short, "")) or short
+    return _post_id(url) or url
+
+
+def rekey_cache() -> int:
+    """File rows saved under a raw link under their post instead, so every link to that post finds them."""
+    changed = 0
+    for url, kind, created_at in DB.execute("SELECT url, kind, created_at FROM cache WHERE url LIKE 'http%'").fetchall():
+        key = cache_key(url)
+        if key == url:
+            continue
+        newer = DB.execute("SELECT 1 FROM cache WHERE url = ? AND created_at >= ?", (key, created_at)).fetchone()
+        if newer:
+            DB.execute("DELETE FROM cache WHERE url = ?", (url,))
+        else:
+            DB.execute("UPDATE OR REPLACE cache SET url = ? WHERE url = ?", (key, url))
+            if kind == "album":
+                old, new = (hashlib.sha256(k.encode()).hexdigest()[:16] for k in (url, key))
+                DB.execute("INSERT OR IGNORE INTO album_items SELECT ?, url, items, created_at FROM album_items WHERE token = ?", (new, old))
+        changed += 1
+    DB.commit()
+    return changed
+
+
+async def upgrade_cache_keys():
+    """Runs once: look up where the short links saved so far lead, then file everything by post."""
+    if DB.execute("PRAGMA user_version").fetchone()[0] >= 8:
+        return
+    links = [u for u, in DB.execute("SELECT url FROM cache WHERE url LIKE 'http%'") if SHORT_LINK_RE.search(u)]
+    for i in range(0, len(links), 3):
+        await asyncio.gather(*(asyncio.to_thread(resolve_short_link, u) for u in links[i:i + 3]))
+        for u in links[i:i + 3]:
+            save_short_link(u)
+        await asyncio.sleep(0.3)
+    changed = rekey_cache()
+    DB.execute("PRAGMA user_version = 8")
+    DB.commit()
+    log.info("Cache is now filed by post: %d short links looked up, %d rows moved", len(links), changed)
 
 
 def cache_get(url: str):
@@ -800,7 +884,8 @@ def purge_old_cache(days: int = CACHE_RETENTION_DAYS) -> int:
             else:
                 cursor = conn.execute("DELETE FROM cache WHERE created_at < ?", (cutoff,))
             deleted_count = cursor.rowcount
-            conn.execute("DELETE FROM album_items WHERE created_at < ?", (time.time() - CACHE_RETENTION_DAYS * 86400,))
+            for table in ("album_items", "short_links"):
+                conn.execute(f"DELETE FROM {table} WHERE created_at < ?", (time.time() - CACHE_RETENTION_DAYS * 86400,))
         conn.close()
         if deleted_count > 0:
             log.info("Purged %d cache entries older than %d days (%d months)", deleted_count, days, max(1, days // 30))
@@ -6451,6 +6536,10 @@ async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE, in
         await prompt_music_or_video(url, message)
         return
 
+    if SHORT_LINK_RE.search(url) and _short_link_id(url) not in SHORT_LINKS:
+        await asyncio.to_thread(resolve_short_link, url)  # finds the post in the cache; the extractors reuse it too
+        save_short_link(url)
+
     # Fast-path cache hit: skip sending/deleting status placeholder completely (~1.4s faster)
     cached = cache_get(url)
     if cached:
@@ -6528,8 +6617,6 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
     try:
         info = await info_task if info_task else None  # analysed while the user was choosing
         async with PROCESS_LOCK:
-            if site_of(url) == "tiktok":
-                await asyncio.to_thread(resolve_tiktok_short, url)  # extract_tiktok reuses the result
             cached = cache_get(url)
             if cached:
                 log.info("Cache hit after lock for %s", url)
@@ -7375,6 +7462,8 @@ async def post_init(application: Application):
         log.info("Registered Telegram bot commands successfully.")
     except Exception as e:
         log.warning("Failed to set bot commands: %s", e)
+
+    spawn(upgrade_cache_keys())
 
     # Launch background tasks with strong references to prevent Python 3.11 GC reaping
     global BACKGROUND_TASKS
