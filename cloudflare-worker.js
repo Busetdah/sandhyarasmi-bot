@@ -99,6 +99,41 @@ function isHostAllowed(hostname) {
   return ALLOWED_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith("." + suffix));
 }
 
+// Send a multipart form to Telegram while the file is still arriving from the CDN, so download and
+// upload overlap. Returns null when the file size is unknown (Telegram needs a Content-Length).
+async function streamToTelegram(apiUrl, fields, fileField, filename, upstream) {
+  const size = Number(upstream.headers.get("content-length"));
+  if (!size || !upstream.body || upstream.headers.get("content-encoding")) return null;
+
+  const boundary = `----relay${crypto.randomUUID()}`;
+  let head = "";
+  for (const [name, value] of Object.entries(fields)) {
+    head += `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+  }
+  head += `--${boundary}\r\nContent-Disposition: form-data; name="${fileField}"; filename="${filename}"\r\nContent-Type: ${upstream.headers.get("content-type") || "application/octet-stream"}\r\n\r\n`;
+  const headBytes = new TextEncoder().encode(head);
+  const tailBytes = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
+
+  const { readable, writable } = new FixedLengthStream(headBytes.length + size + tailBytes.length);
+  const pump = (async () => {
+    let writer = writable.getWriter();
+    await writer.write(headBytes);
+    writer.releaseLock();
+    await upstream.body.pipeTo(writable, { preventClose: true });
+    writer = writable.getWriter();
+    await writer.write(tailBytes);
+    await writer.close();
+  })();
+  pump.catch(() => {}); // a broken download also fails the request below
+
+  const resp = await fetch(apiUrl, {
+    method: "POST",
+    headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+    body: readable,
+  });
+  return resp.json();
+}
+
 const ROUTES = {
   "/v.mp4": { contentType: "video/mp4", filename: "file.mp4" },
   "/p.jpg": { contentType: "image/jpeg", filename: "file.jpg" },
@@ -120,6 +155,15 @@ export default {
     // -----------------------------------------------------------------------
     // 1. SECURE TELEGRAM API GATEWAY (ZERO-TOKEN LEAK TO FRIEND'S SERVER)
     // -----------------------------------------------------------------------
+    // File download (getFile), same layout as api.telegram.org: /file/bot<secret>/<file_path>
+    const fileMatch = url.pathname.match(/^\/file\/bot([^\/]+)(\/.+)$/);
+    if (fileMatch) {
+      if (fileMatch[1] !== clientSecret) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return fetch(`https://api.telegram.org/file/bot${realToken}${fileMatch[2]}`);
+    }
+
     if (url.pathname.startsWith("/bot")) {
       const match = url.pathname.match(/^\/bot(?:\/)?([^\/]+)(.*)/);
 
@@ -178,6 +222,7 @@ export default {
 
       // Sedot file dari CDN sumber via Cloudflare 10 Gbps (dengan anti-403 Referer)
       let upstream;
+      let fetchSource;
       try {
         const fetchHeaders = {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -191,10 +236,11 @@ export default {
           fetchHeaders["Referer"] = "https://twitter.com/";
         }
 
-        upstream = await fetch(mediaUrl, {
+        fetchSource = () => fetch(mediaUrl, {
           headers: fetchHeaders,
           cf: { cacheTtl: 0, cacheEverything: false },
         });
+        upstream = await fetchSource();
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, description: `Fetch upstream failed: ${err}` }), { status: 502 });
       }
@@ -203,7 +249,6 @@ export default {
         return new Response(JSON.stringify({ ok: false, description: `Upstream error: ${upstream.status}` }), { status: 502 });
       }
 
-      const mediaBlob = await upstream.blob();
       const kind = body.kind || "video";
       const caption = body.caption || "";
       const parseMode = body.parse_mode || "HTML";
@@ -211,9 +256,6 @@ export default {
       // Coba in-place edit jika ada message_id
       if (body.message_id) {
         try {
-          const editForm = new FormData();
-          editForm.append("chat_id", String(chatId));
-          editForm.append("message_id", String(body.message_id));
           const mediaObj = {
             type: kind === "animation" ? "animation" : (kind === "video" ? "video" : "photo"),
             media: "attach://media_file",
@@ -226,15 +268,17 @@ export default {
             if (body.width) mediaObj.width = body.width;
             if (body.height) mediaObj.height = body.height;
           }
-          editForm.append("media", JSON.stringify(mediaObj));
           const filename = kind === "video" ? "file.mp4" : (kind === "animation" ? "file.gif" : "file.jpg");
-          editForm.append("media_file", mediaBlob, filename);
+          const editUrl = `https://api.telegram.org/bot${realToken}/editMessageMedia`;
+          const editFields = { chat_id: String(chatId), message_id: String(body.message_id), media: JSON.stringify(mediaObj) };
 
-          const editResp = await fetch(`https://api.telegram.org/bot${realToken}/editMessageMedia`, {
-            method: "POST",
-            body: editForm,
-          });
-          const editJson = await editResp.json();
+          let editJson = await streamToTelegram(editUrl, editFields, "media_file", filename, upstream);
+          if (!editJson) {
+            const editForm = new FormData();
+            for (const [name, value] of Object.entries(editFields)) editForm.append(name, value);
+            editForm.append("media_file", await upstream.blob(), filename);
+            editJson = await (await fetch(editUrl, { method: "POST", body: editForm })).json();
+          }
           if (editJson.ok) {
             return new Response(JSON.stringify(editJson), {
               status: 200,
@@ -242,7 +286,17 @@ export default {
             });
           }
         } catch (_) {}
+        // The edit used up the download, so fetch the file again for a new message.
+        try {
+          upstream = await fetchSource();
+        } catch (err) {
+          return new Response(JSON.stringify({ ok: false, description: `Fetch upstream failed: ${err}` }), { status: 502 });
+        }
+        if (!upstream.ok) {
+          return new Response(JSON.stringify({ ok: false, description: `Upstream error: ${upstream.status}` }), { status: 502 });
+        }
       }
+      const mediaBlob = await upstream.blob();
 
       // Kirim direct sendVideo / sendAnimation / sendPhoto
       const sendMethod = kind === "animation" ? "sendAnimation" : (kind === "video" ? "sendVideo" : "sendPhoto");

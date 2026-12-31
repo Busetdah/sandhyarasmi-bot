@@ -6,21 +6,25 @@ import asyncio
 import html
 import http.cookiejar
 import io
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from urllib.request import getproxies
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -59,13 +63,15 @@ def get_no_preview_kwargs() -> dict:
     return {"disable_web_page_preview": True}
 
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.error import TimedOut, NetworkError
+from telegram.error import BadRequest, TimedOut
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -86,16 +92,34 @@ CACHE_DB_PATH = os.environ.get("CACHE_DB_PATH", "/data/cache.db")
 COOKIES_FILE_PATH = os.environ.get("COOKIES_FILE_PATH", "/data/cookies.txt")
 MAX_RELAY_BYTES = int(os.environ.get("MAX_RELAY_BYTES", 20 * 1024 * 1024))
 CACHE_RETENTION_DAYS = int(os.environ.get("CACHE_RETENTION_DAYS", "60"))
+LINK_TIMEOUT = float(os.environ.get("LINK_TIMEOUT", 180))
 EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", 30))
 COURTESY_DELAY = float(os.environ.get("COURTESY_DELAY", 0.0))
 RATE_LIMIT_SECONDS = float(os.environ.get("RATE_LIMIT_SECONDS", 2.0))
 AI_CHECK_INTERVAL_SECONDS = int(os.environ.get("AI_CHECK_INTERVAL_SECONDS", 1800))
 AI_NEW_MODEL_MAX_AGE_DAYS = int(os.environ.get("AI_NEW_MODEL_MAX_AGE_DAYS", 7))
-logging.basicConfig(
-    level=os.environ.get("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format=LOG_FORMAT)
 log = logging.getLogger("tg-relay-bot")
+
+
+class RedactingFormatter(logging.Formatter):
+    """Replace every known token with *** in the final log text, tracebacks included."""
+
+    _raw = (BOT_TOKEN, WORKER_TOKEN, os.environ.get("TELEGRAM_API_BASE_URL", "").split("/bot")[-1].strip("/"))
+    _secrets = sorted({v for r in _raw if len(r) >= 6 and "://" not in r for v in (r, quote(r), quote(r, safe=""))}, key=len, reverse=True)
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text
+
+
+for _handler in logging.getLogger().handlers:
+    _handler.setFormatter(RedactingFormatter(LOG_FORMAT))
+# httpx logs the full request URL (token included) on every poll.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Elevate polling timeout and retry logs from Updater to WARNING so network stalls are visible
 class UpdaterRetryLogFilter(logging.Filter):
@@ -113,16 +137,69 @@ _updater_logger.addFilter(UpdaterRetryLogFilter())
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"]+")
 
-SUPPORTED_HOST_HINTS = (
-    "tiktok.com", "vt.tiktok.com", "vm.tiktok.com",
-    "reddit.com", "redd.it",
-    "threads.net", "threads.com",
-    "instagram.com",
-    "twitter.com", "x.com",
-    "pinterest.com", "pin.it",
-    "facebook.com", "fb.watch",
-    "youtube.com", "youtu.be",
-)
+# Exact hosts (and their subdomains) per platform. Never test these with "in url":
+# "https://evil.example/?facebook.com" contains facebook.com but is not Facebook.
+SITE_HOSTS = {
+    "tiktok": ("tiktok.com", "vxtiktok.com"),
+    "reddit": ("reddit.com", "redd.it", "vxreddit.com"),
+    "threads": ("threads.net", "threads.com"),
+    "instagram": ("instagram.com", "ddinstagram.com", "kkinstagram.com"),
+    "twitter": ("twitter.com", "x.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com"),
+    "pinterest": ("pinterest.com", "pin.it"),
+    "facebook": ("facebook.com", "fb.watch"),
+    "youtube": ("youtube.com", "youtu.be"),
+}
+
+
+@lru_cache(maxsize=2048)
+def site_of(url: str) -> str | None:
+    """Return the platform a URL really belongs to, judged by its hostname only."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or "\\" in url or "@" in parsed.netloc:
+        return None
+    for site, hosts in SITE_HOSTS.items():
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return site
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Network guard: links from chat must never reach the LAN, Docker or localhost.
+# It filters the DNS answer Python already needs to connect, so it adds no request
+# and also covers redirects and media URLs (requests + in-process yt-dlp).
+# ---------------------------------------------------------------------------
+NET_ALLOW_CIDRS = [ipaddress.ip_network(c) for c in os.environ.get("NET_ALLOW_CIDRS", "").replace(",", " ").split()]
+_TRUSTED_HOSTS = {
+    urlparse(u).hostname
+    for u in (WORKER_BASE_URL, os.environ.get("TELEGRAM_API_BASE_URL", ""), *(v for k, v in getproxies().items() if k in ("http", "https", "all")))
+    if u and "://" in u
+}
+_real_getaddrinfo = socket.getaddrinfo
+
+
+@lru_cache(maxsize=4096)
+def _is_public_ip(addr: str) -> bool:
+    ip = ipaddress.ip_address(addr.split("%")[0])
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_global or any(ip in net for net in NET_ALLOW_CIDRS)
+
+
+def _guarded_getaddrinfo(host, *args, **kwargs):
+    infos = _real_getaddrinfo(host, *args, **kwargs)
+    name = host.decode() if isinstance(host, bytes) else host
+    if name is None or name in _TRUSTED_HOSTS:
+        return infos
+    public = [i for i in infos if i[0] not in (socket.AF_INET, socket.AF_INET6) or _is_public_ip(i[4][0])]
+    if infos and not public:
+        raise socket.gaierror(socket.EAI_FAIL, f"alamat internal diblokir: {name}")
+    return public
+
+
+socket.getaddrinfo = _guarded_getaddrinfo
 
 MAX_CONCURRENT_EXTRACTS = int(os.environ.get("MAX_CONCURRENT_EXTRACTS", 5))
 PROCESS_LOCK = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTS)
@@ -374,7 +451,7 @@ def init_db():
     except sqlite3.OperationalError:
         pass
     try:
-        conn.execute("DELETE FROM cache WHERE url LIKE '%aoBSCdEOKx4%' OR caption NOT LIKE '%<blockquote>%' OR caption LIKE '%expandable%' OR url LIKE '%DeIwpiiRz9D%' OR caption LIKE '%...' OR url LIKE '%threads.%' OR url LIKE '%/share/%' OR (url LIKE '%tiktok.%' AND kind IN ('photo', 'text')) OR (kind = 'text' AND (url LIKE '%/vt.%' OR url LIKE '%/vm.%' OR url LIKE '%tiktok.com%')) OR (kind IN ('text', 'photo') AND (url LIKE '%facebook.com%' OR url LIKE '%fb.watch%')) OR (kind = 'video' AND (url LIKE '%youtu%')) OR (kind = 'photo' AND url LIKE '%instagram.com%' AND url LIKE '%img_index%')")
+        conn.execute("DELETE FROM cache WHERE (kind IN ('photo', 'text') AND (url LIKE 'tiktok:%' OR url LIKE 'facebook:%')) OR url LIKE 'http%' AND (url LIKE '%aoBSCdEOKx4%' OR caption NOT LIKE '%<blockquote>%' OR caption LIKE '%expandable%' OR url LIKE '%DeIwpiiRz9D%' OR caption LIKE '%...' OR url LIKE '%threads.%' OR url LIKE '%/share/%' OR (url LIKE '%tiktok.%' AND kind IN ('photo', 'text')) OR (kind = 'text' AND (url LIKE '%/vt.%' OR url LIKE '%/vm.%' OR url LIKE '%tiktok.com%')) OR (kind IN ('text', 'photo') AND (url LIKE '%facebook.com%' OR url LIKE '%fb.watch%')) OR (kind = 'video' AND (url LIKE '%youtu%')) OR (kind = 'photo' AND url LIKE '%instagram.com%' AND url LIKE '%img_index%'))")
     except Exception as e:
         log.warning("Failed to purge stale threads/tiktok/caption cache: %s", e)
     try:
@@ -384,6 +461,7 @@ def init_db():
             log.info("Purged %d cache entries older than %d days (2 months) on startup", c.rowcount, CACHE_RETENTION_DAYS)
     except Exception as e:
         log.warning("Failed to purge old cache on startup: %s", e)
+    conn.execute("DELETE FROM cache WHERE file_id = 'pending'")
     conn.commit()
     try:
         conn.execute("VACUUM")
@@ -395,28 +473,25 @@ def init_db():
 DB = init_db()
 DB_LOCK = threading.Lock()
 
+def _ids_from_env(name: str) -> set[int]:
+    return {int(x) for x in re.findall(r"\d+", os.environ.get(name, ""))}
+
+
 OWNER_USERNAMES = {"thisistag"}
 OWNER_USER_IDS: set[int] = set()
-TESTER_USERNAMES = {"thisistag", "nawocci", "azrim89"}
+# Numeric IDs cannot change hands the way usernames can. Once set, OWNER_USERNAMES is ignored.
+OWNER_IDS_ENV = _ids_from_env("OWNER_USER_IDS")
 
 
 def is_owner(user) -> bool:
     if not user:
         return False
+    if OWNER_IDS_ENV:
+        return user.id in OWNER_IDS_ENV
     if user.username and user.username.lstrip("@").lower() in OWNER_USERNAMES:
         OWNER_USER_IDS.add(user.id)
         return True
     if user.id in OWNER_USER_IDS:
-        return True
-    return False
-
-
-def is_tester(user) -> bool:
-    if not user:
-        return False
-    if is_owner(user):
-        return True
-    if user.username and user.username.lstrip("@").lower() in TESTER_USERNAMES:
         return True
     return False
 
@@ -447,7 +522,10 @@ def get_all_allowed_chats():
 
 def rebuild_active_cookies_pool():
     """Rebuild the active /data/cookies.txt file from valid and enabled user cookies."""
-    rows = DB.execute("SELECT cookie_text FROM user_cookies WHERE is_valid = 1 AND (is_enabled IS NULL OR is_enabled = 1) ORDER BY updated_at DESC").fetchall()
+    rows = DB.execute("SELECT cookie_text, user_id, username FROM user_cookies WHERE is_valid = 1 AND (is_enabled IS NULL OR is_enabled = 1) ORDER BY updated_at DESC").fetchall()
+    # Only the owner feeds the shared cookie; rows from anyone else are kept but never used.
+    # Do not call is_owner() here: it remembers IDs as owner, and a stored name may just be a first name.
+    rows = [r for r in rows if (r[1] in OWNER_IDS_ENV if OWNER_IDS_ENV else (r[2] or "").lower() in OWNER_USERNAMES)]
     if not rows:
         if os.path.exists(COOKIES_FILE_PATH):
             try:
@@ -466,62 +544,52 @@ def rebuild_active_cookies_pool():
 rebuild_active_cookies_pool()
 
 
-def test_and_save_user_cookies(user_id: int, username: str, raw_text: str) -> bool:
-    """Parse, validate, and test cookies live for a specific user."""
-    parsed_netscape = parse_cookie_input(raw_text)
-    if not parsed_netscape:
-        return False
+# Pages that redirect to a login form unless the session is really signed in.
+LOGIN_PROBES = {
+    "instagram.com": ("sessionid", "https://www.instagram.com/accounts/edit/"),
+    "facebook.com": ("xs", "https://www.facebook.com/settings"),
+}
 
-    temp_path = COOKIES_FILE_PATH + f".temp_{user_id}"
-    os.makedirs(os.path.dirname(COOKIES_FILE_PATH) or ".", exist_ok=True)
-    try:
-        with open(temp_path, "w", encoding="utf-8") as f:
-            f.write(parsed_netscape.strip() + "\n")
 
-        cmd = ["yt-dlp", "-j", "--cookies", temp_path, "--no-warnings", "https://www.instagram.com/reel/DbnxZwvouLa/"]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-
-        if res.returncode == 0:
-            DB.execute(
-                "INSERT OR REPLACE INTO user_cookies (user_id, username, cookie_text, is_valid, is_enabled, updated_at) VALUES (?, ?, ?, 1, 1, ?)",
-                (user_id, username, parsed_netscape.strip(), time.time()),
-            )
-            DB.commit()
-            rebuild_active_cookies_pool()
-            return True
-        else:
-            log.warning("yt-dlp test failed for user %s (code %s): %s", user_id, res.returncode, (res.stderr or res.stdout).strip()[:300])
-            has_valid_cookie_keys = any(k in parsed_netscape for k in ["sessionid", "c_user", "xs"])
-            if has_valid_cookie_keys:
-                log.info("Saving cookies anyway for user %s as fallback", user_id)
-                DB.execute(
-                    "INSERT OR REPLACE INTO user_cookies (user_id, username, cookie_text, is_valid, is_enabled, updated_at) VALUES (?, ?, ?, 1, 1, ?)",
-                    (user_id, username, parsed_netscape.strip(), time.time()),
-                )
-                DB.commit()
-                rebuild_active_cookies_pool()
+def cookies_are_logged_in(netscape_text: str) -> bool:
+    """True when at least one of the Instagram/Facebook sessions in the file is accepted by the site."""
+    from curl_cffi import requests as creq
+    found: dict[str, dict[str, str]] = {d: {} for d in LOGIN_PROBES}
+    for line in netscape_text.splitlines():
+        cols = line.removeprefix("#HttpOnly_").rstrip("\r").split("\t")
+        if len(cols) == 7 and not cols[0].startswith("#"):
+            domain = ".".join(cols[0].lstrip(".").split(".")[-2:])
+            if domain in found:
+                found[domain][cols[5]] = cols[6]
+    for domain, (key, probe_url) in LOGIN_PROBES.items():
+        if not found[domain].get(key):
+            continue
+        try:
+            with creq.Session(impersonate="chrome") as sess:
+                for name, value in found[domain].items():
+                    sess.cookies.set(name, value, domain=f".{domain}", path="/", secure=True)
+                resp = sess.get(probe_url, allow_redirects=False, timeout=15)
+            target = (resp.headers.get("Location") or "").lower()
+            if resp.status_code in (200, 301, 302) and not any(k in target for k in ("login", "challenge", "checkpoint", "suspended")):
                 return True
-            return False
-    except Exception as e:
-        log.warning("User cookie test failed for %s: %s", user_id, e)
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        has_valid_cookie_keys = any(k in parsed_netscape for k in ["sessionid", "c_user", "xs"])
-        if has_valid_cookie_keys:
-            log.info("Saving cookies anyway for user %s after exception fallback", user_id)
-            DB.execute(
-                "INSERT OR REPLACE INTO user_cookies (user_id, username, cookie_text, is_valid, is_enabled, updated_at) VALUES (?, ?, ?, 1, 1, ?)",
-                (user_id, username, parsed_netscape.strip(), time.time()),
-            )
-            DB.commit()
-            rebuild_active_cookies_pool()
-            return True
+            log.warning("Cookie login check for %s rejected (HTTP %s)", domain, resp.status_code)
+        except Exception as e:
+            log.warning("Cookie login check for %s failed: %s", domain, e)
+    return False
+
+
+def test_and_save_user_cookies(user_id: int, username: str, raw_text: str) -> bool:
+    """Save cookies only when the site confirms they are logged in, so a bad paste never replaces a working session."""
+    parsed_netscape = parse_cookie_input(raw_text)
+    if not parsed_netscape or not cookies_are_logged_in(parsed_netscape):
         return False
+    DB.execute(
+        "INSERT OR REPLACE INTO user_cookies (user_id, username, cookie_text, is_valid, is_enabled, updated_at) VALUES (?, ?, ?, 1, 1, ?)",
+        (user_id, username, parsed_netscape.strip(), time.time()),
+    )
+    DB.commit()
+    rebuild_active_cookies_pool()
+    return True
 
 
 def toggle_user_cookies(user_id: int) -> bool | None:
@@ -578,8 +646,52 @@ def get_loaded_cookiejar() -> http.cookiejar.MozillaCookieJar | None:
 # Cache (sqlite) — url -> telegram file_id / album json + caption
 # ---------------------------------------------------------------------------
 
+POST_ID_PATTERNS = {
+    "tiktok": r"/(?:video|photo)/(\d+)",
+    "instagram": r"(?<!/share)/(?:p|reels?|tv)/(?!audio/)([A-Za-z0-9_-]+)",
+    "twitter": r"/status/(\d+)",
+    "threads": r"/post/([A-Za-z0-9_-]+)",
+    "reddit": r"/comments/([a-z0-9]+)(?:/[^/?#]*)?/?(?:[?#]|$)",
+    "pinterest": r"/pin/(\d+)",
+    "facebook": r"/reel/(\d+)|/videos/(?:[^/?#]+/)?(\d+)|/watch/?\?(?:[^#]*&)?v=(\d+)",
+    "youtube": r"youtu\.be/([\w-]{11})|/(?:shorts|live)/([\w-]{11})|/watch\?(?:[^#]*&)?v=([\w-]{11})",
+}
+TIKTOK_SHORT_LINKS: dict[str, str] = {}
+
+
+def resolve_tiktok_short(url: str) -> str | None:
+    """Return the full URL behind a vt/vm/t TikTok link. Remembered, because every share creates a new short link."""
+    if url in TIKTOK_SHORT_LINKS:
+        return TIKTOK_SHORT_LINKS[url]
+    if not any(k in url.lower() for k in ("vt.tiktok.com", "vm.tiktok.com", "tiktok.com/t/")):
+        return None
+    try:
+        r = HTTP_SESSION.get(url, allow_redirects=False, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, timeout=10)
+        loc = r.headers.get("Location")
+        if loc:
+            if len(TIKTOK_SHORT_LINKS) > 2000:
+                TIKTOK_SHORT_LINKS.clear()
+            TIKTOK_SHORT_LINKS[url] = urljoin(url, loc)
+            log.info("Resolved TikTok shortlink via 301 Location: %s -> %s", url, loc)
+            return TIKTOK_SHORT_LINKS[url]
+    except requests.RequestException as e:
+        log.debug("TikTok shortlink redirect error for %s: %s", url, e)
+    return None
+
+
+def cache_key(url: str) -> str:
+    """Same post, same key: ignores ?igsh=, ?si=, m./www. and short links. Unknown URL shapes stay as they are."""
+    full = TIKTOK_SHORT_LINKS.get(url, url)
+    site = site_of(full)
+    m = re.search(POST_ID_PATTERNS[site], full) if site else None
+    return f"{site}:{next(g for g in m.groups() if g)}" if m else url
+
+
 def cache_get(url: str):
-    row = DB.execute("SELECT kind, file_id, caption FROM cache WHERE url = ?", (url,)).fetchone()
+    # The second value finds rows written before cache_key() existed.
+    row = DB.execute(
+        "SELECT kind, file_id, caption FROM cache WHERE url IN (?, ?) ORDER BY created_at DESC LIMIT 1", (cache_key(url), url)
+    ).fetchone()
     if not row:
         return None
     kind, file_id, caption = row[0], row[1], row[2] if len(row) > 2 else None
@@ -595,8 +707,13 @@ def cache_get(url: str):
 def cache_set(url: str, kind: str, file_id: str, caption: str | None = None):
     DB.execute(
         "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, created_at) VALUES (?, ?, ?, ?, ?)",
-        (url, kind, file_id, caption, time.time()),
+        (cache_key(url), kind, file_id, caption, time.time()),
     )
+    DB.commit()
+
+
+def cache_delete(url: str):
+    DB.execute("DELETE FROM cache WHERE url IN (?, ?)", (cache_key(url), url))
     DB.commit()
 
 
@@ -604,7 +721,7 @@ def cache_set_album(url: str, items: list, caption: str | None = None):
     file_id_json = json.dumps(items)
     DB.execute(
         "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, created_at) VALUES (?, ?, ?, ?, ?)",
-        (url, "album", file_id_json, caption, time.time()),
+        (cache_key(url), "album", file_id_json, caption, time.time()),
     )
     DB.commit()
 
@@ -667,28 +784,11 @@ def clean_orphan_temp_files() -> int:
 # ---------------------------------------------------------------------------
 
 def looks_supported(url: str) -> bool:
-    return any(host in url.lower() for host in SUPPORTED_HOST_HINTS)
+    return site_of(url) is not None
 
 
 def detect_platform_name(url: str) -> str:
-    url_lower = url.lower()
-    if "tiktok.com" in url_lower:
-        return "tiktok"
-    elif "instagram.com" in url_lower:
-        return "instagram"
-    elif "reddit.com" in url_lower or "redd.it" in url_lower:
-        return "reddit"
-    elif "threads.net" in url_lower or "threads.com" in url_lower:
-        return "threads"
-    elif any(k in url_lower for k in ["twitter.com", "x.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com"]):
-        return "twitter"
-    elif "pinterest.com" in url_lower or "pin.it" in url_lower:
-        return "pinterest"
-    elif "facebook.com" in url_lower or "fb.watch" in url_lower:
-        return "facebook"
-    elif "youtube.com" in url_lower or "youtu.be" in url_lower:
-        return "youtube"
-    return "source"
+    return site_of(url) or "source"
 
 
 def clean_uploader_text(uploader: str) -> str:
@@ -730,7 +830,7 @@ def clean_metadata_fields(info: dict, url: str) -> tuple[str, str]:
             break
 
     # 1b. Handle Facebook author - title pattern: "Author - Description" or "Author | Description"
-    if "facebook.com" in url.lower() or "fb.watch" in url.lower() or detect_platform_name(url) == "facebook":
+    if site_of(url) == "facebook":
         if is_fb_generic_or_error(title):
             title = ""
         if is_fb_generic_or_error(desc):
@@ -872,29 +972,9 @@ def format_caption(info: dict, url: str) -> str:
 
 def extract_tiktok(url: str) -> dict | None:
     """Extract TikTok video or photo slides using TikWM API + yt-dlp fallback."""
-    urls_to_try = []
-    resolved_url = None
-
     # Resolve short links (vt.tiktok.com, vm.tiktok.com, tiktok.com/t/) to avoid redirect timeouts on TikWM
-    if any(k in url.lower() for k in ["vt.tiktok.com", "vm.tiktok.com", "tiktok.com/t/"]):
-        try:
-            r = HTTP_SESSION.get(
-                url,
-                allow_redirects=False,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                timeout=10,
-            )
-            loc = r.headers.get("Location") or r.headers.get("location")
-            if loc:
-                from urllib.parse import urljoin
-                loc = urljoin(url, loc)
-                resolved_url = loc
-                clean_loc = re.sub(r"\?.*$", "", loc)
-                if clean_loc not in urls_to_try:
-                    urls_to_try.append(clean_loc)
-                log.info("Resolved TikTok shortlink via 301 Location: %s -> %s", url, loc)
-        except Exception as e:
-            log.debug("TikTok shortlink redirect error for %s: %s", url, e)
+    resolved_url = resolve_tiktok_short(url)
+    urls_to_try = [re.sub(r"\?.*$", "", resolved_url)] if resolved_url else []
 
     if url not in urls_to_try:
         urls_to_try.append(url)
@@ -1205,10 +1285,11 @@ class _YtdlpSilentLogger:
 
 
 def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
-    is_ig = "instagram.com" in url.lower()
-    is_fb = "facebook.com" in url.lower() or "fb.watch" in url.lower()
-    is_tt = "tiktok.com" in url.lower() or "douyin.com" in url.lower()
-    is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+    site = site_of(url)
+    is_ig = site == "instagram"
+    is_fb = site == "facebook"
+    is_tt = site == "tiktok"
+    is_yt = site == "youtube"
     clean_target = url
 
     if is_yt:
@@ -1279,8 +1360,11 @@ def ytdlp_extract(url: str, use_cookies: bool = True) -> dict | None:
                 log.info("yt-dlp returned empty metadata for %s: %s", url, err_out[-300:])
                 return _error_payload_from_msg(err_out)
             return None
+        if data.get("extractor_key") == "Generic" and site_of(data.get("webpage_url") or "") is None:
+            log.info("Ignoring media from unsupported site behind %s", url)
+            return None
     else:
-        cmd = ["yt-dlp", "-j", "--no-playlist", "--no-warnings"]
+        cmd = ["yt-dlp", "-j", "--no-playlist", "--no-warnings", "--ies", "default,-generic"]
         if is_yt:
             cmd.extend(["--extractor-args", "youtube:player_client=default,ios"])
         if use_ck:
@@ -1341,6 +1425,9 @@ def get_best_ig_media_url(node_or_media: dict, is_vid: bool) -> str:
             if best.get("src"):
                 return best["src"]
         return node_or_media.get("display_url") or ""
+
+
+IG_SHORTCODE_RE = re.compile(r"(?<!/share)/(?:p|reels?|tv)/(?!audio/)([A-Za-z0-9_-]+)")
 
 
 def ig_shortcode_to_media_id(shortcode: str) -> str | None:
@@ -1671,7 +1758,7 @@ def extract_ig_polaris_web(clean_url: str, shortcode: str) -> dict | None:
 def extract_ig_embed(clean_url: str) -> dict | None:
     """Extract complete Instagram carousel/post data from Instagram embed HTML."""
     try:
-        m_sc = re.search(r"/(?:p|reel)/([A-Za-z0-9_-]+)", clean_url)
+        m_sc = IG_SHORTCODE_RE.search(clean_url)
         if not m_sc:
             return None
         shortcode = m_sc.group(1)
@@ -1810,7 +1897,7 @@ def extract_ig_graphql(shortcode: str) -> dict | None:
             }),
         }
         cookies_jar = get_loaded_cookiejar()
-        resp = HTTP_SESSION.post(url, headers=headers, data=data, cookies=cookies_jar, timeout=EXTRACT_TIMEOUT)
+        resp = HTTP_SESSION.post(url, headers=headers, data=data, cookies=cookies_jar, timeout=EXTRACT_TIMEOUT if cookies_jar else 8)
         if resp.status_code != 200:
             log.debug("Instagram GraphQL returned %d for shortcode %s", resp.status_code, shortcode)
             return None
@@ -1873,7 +1960,7 @@ def gallerydl_extract(url: str, use_cookies: bool = True) -> dict | None:
     if not shutil.which("gallery-dl"):
         return None
 
-    is_ig = "instagram.com" in url.lower()
+    is_ig = site_of(url) == "instagram"
     clean_target = re.sub(r"\?.*$", "", url).rstrip("/") + "/" if is_ig else url
 
     cmd = ["gallery-dl", "-j", "--no-part"]
@@ -1968,8 +2055,8 @@ def extract_instagram(url: str) -> dict | None:
     log.info("Extracting Instagram (Hybrid Pipeline) for clean URL: %s", clean_url)
 
     use_auth = has_active_cookies()
-    is_reel = "/reel/" in clean_url.lower()
-    m_sc = re.search(r"/(?:p|reel)/([A-Za-z0-9_-]+)", clean_url)
+    is_reel = any(k in clean_url.lower() for k in ("/reel/", "/reels/"))
+    m_sc = IG_SHORTCODE_RE.search(clean_url)
     shortcode = m_sc.group(1) if m_sc else None
 
     # 1. Prioritize yt-dlp for Reels (Full 1080p pristine quality for video)
@@ -2000,8 +2087,8 @@ def extract_instagram(url: str) -> dict | None:
         log.info("Instagram extracted via Public Embed (Zero Cookies)")
         return embed_info
 
-    # 5. Try Instagram GraphQL API & gallery-dl (Authenticated sessions and carousels)
-    if shortcode and use_auth:
+    # 5. Try Instagram GraphQL API (public posts work without cookies too)
+    if shortcode:
         gql_info = extract_ig_graphql(shortcode)
         if gql_info:
             log.info("Instagram extracted via GraphQL API for %s", shortcode)
@@ -2457,7 +2544,7 @@ def extract_threads(url: str) -> dict | None:
 
 def og_scrape_fallback(url: str) -> dict | None:
     log.info("Running OG-scrape fallback for %s", url)
-    is_fb = any(k in url.lower() for k in ["facebook.com", "fb.watch"])
+    is_fb = site_of(url) == "facebook"
     headers = {
         "User-Agent": "Twitterbot/1.0" if is_fb else "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -2519,7 +2606,7 @@ def og_scrape_fallback(url: str) -> dict | None:
         any(k in image_url for k in ["redditstatic.com", "share.redd.it/preview", "play-icon", "photomode-share-video"])
         or is_avatar_url(image_url)
         or is_threads_generic_card(image_url)
-        or any(k in url.lower() for k in ["tiktok.com", "vt.tiktok.com", "vm.tiktok.com"])
+        or site_of(url) == "tiktok"
     ):
         image_url = None
 
@@ -2551,7 +2638,7 @@ def og_scrape_fallback(url: str) -> dict | None:
         }
     if og_title or og_desc:
         # TikTok should never fallback to plain text if media extraction failed!
-        if any(k in url.lower() for k in ["tiktok.com", "vt.tiktok.com", "vm.tiktok.com"]):
+        if site_of(url) == "tiktok":
             log.warning("OG-scrape fallback rejected text-only result for TikTok: %s", url)
             return None
         return {
@@ -2598,6 +2685,33 @@ def is_fb_generic_or_error(text: str) -> bool:
     return False
 
 
+def get_fb_curl_session(cookies_jar):
+    """Chrome-like session whose Facebook cookies are bound to .facebook.com, so curl never sends them elsewhere."""
+    fb_cookies = [c for c in (cookies_jar or []) if ("." + (c.domain or "").lstrip(".")).endswith(".facebook.com")]
+    if not fb_cookies:
+        return get_curl_session()
+    from curl_cffi import requests as creq
+    sess = creq.Session(impersonate="chrome")
+    for c in fb_cookies:
+        sess.cookies.set(c.name, c.value or "", domain=".facebook.com", path="/", secure=True)
+    return sess
+
+
+def fb_get(sess, url: str, timeout: float) -> tuple:
+    """GET that follows redirects only while they stay on Facebook. Returns (response | None, redirect_urls)."""
+    hops: list[str] = []
+    for _ in range(8):
+        if site_of(url) != "facebook":
+            break
+        resp = sess.get(url, allow_redirects=False, timeout=timeout)
+        loc = resp.headers.get("Location")
+        if resp.status_code not in (301, 302, 303, 307, 308) or not loc:
+            return resp, hops
+        url = urljoin(url, loc)
+        hops.append(url)
+    return None, hops
+
+
 def extract_facebook(url: str) -> dict | None:
     """Extract Facebook media (video, reels, photo, album, or text) via yt-dlp, Comet SSR JSON & OpenGraph scraper."""
     clean_url = url.strip()
@@ -2623,20 +2737,10 @@ def extract_facebook(url: str) -> dict | None:
     html_text = ""
     resp = None
     used_curl_cffi = False
+    redirect_hops: list[str] = []
     try:
-        fb_cookies = None
-        if cookies_jar:
-            cdict = {c.name: c.value for c in cookies_jar if "facebook.com" in (c.domain or "")}
-            if cdict:
-                fb_cookies = cdict
-        if fb_cookies:
-            from curl_cffi import requests as creq
-            cc_sess = creq.Session(impersonate="chrome")
-        else:
-            cc_sess = get_curl_session()
-        cc_timeout = min(15, EXTRACT_TIMEOUT)
-        r_cc = cc_sess.get(clean_url, cookies=fb_cookies, allow_redirects=True, timeout=cc_timeout) if fb_cookies else cc_sess.get(clean_url, allow_redirects=True, timeout=cc_timeout)
-        if r_cc.status_code == 200 and r_cc.text and ("<meta" in r_cc.text or "fbcdn.net" in r_cc.text):
+        r_cc, redirect_hops = fb_get(get_fb_curl_session(cookies_jar), clean_url, min(15, EXTRACT_TIMEOUT))
+        if r_cc is not None and r_cc.status_code == 200 and r_cc.text and ("<meta" in r_cc.text or "fbcdn.net" in r_cc.text):
             resp = r_cc
             html_text = r_cc.text
             used_curl_cffi = True
@@ -2688,8 +2792,10 @@ def extract_facebook(url: str) -> dict | None:
             loc = hist.headers.get("Location")
             if loc and loc not in canonical_candidates:
                 canonical_candidates.append(loc)
-    if getattr(resp, "url", None) and resp.url not in canonical_candidates:
+    canonical_candidates.extend(redirect_hops)
+    if getattr(resp, "url", None):
         canonical_candidates.append(resp.url)
+    canonical_candidates = [c for c in dict.fromkeys(canonical_candidates) if site_of(c) == "facebook"]
 
     # Check canonical candidates for video / reel hints (e.g. facebook.com/share link resolving to /reel/)
     for cand in canonical_candidates:
@@ -2889,23 +2995,14 @@ def extract_facebook(url: str) -> dict | None:
     # 5b. If crawler HTML substituted lookaside.fbsbx.com or omitted scontent URLs, fetch resolved permalink via curl_cffi Chrome impersonation
     if not images_by_key and not used_curl_cffi:
         try:
-            fb_cookies = None
-            if cookies_jar:
-                cdict = {c.name: c.value for c in cookies_jar if "facebook.com" in (c.domain or "")}
-                if cdict:
-                    fb_cookies = cdict
             cc_targets = []
             for cand_u in [getattr(resp, "url", None), og_url]:
                 if cand_u and cand_u not in cc_targets:
                     cc_targets.append(cand_u)
-            if fb_cookies:
-                from curl_cffi import requests as creq
-                cc_sess = creq.Session(impersonate="chrome")
-            else:
-                cc_sess = get_curl_session()
+            cc_sess = get_fb_curl_session(cookies_jar)
             for target_u in cc_targets:
-                r_cc = cc_sess.get(target_u, cookies=fb_cookies, allow_redirects=True, timeout=15) if fb_cookies else cc_sess.get(target_u, allow_redirects=True, timeout=15)
-                if r_cc.status_code == 200 and "fbcdn.net" in r_cc.text:
+                r_cc, _ = fb_get(cc_sess, target_u, 15)
+                if r_cc is not None and r_cc.status_code == 200 and "fbcdn.net" in r_cc.text:
                     single_media_urls = []
                     for sc_text in re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', r_cc.text, re.DOTALL):
                         if "fbcdn.net" not in sc_text and "all_subattachments" not in sc_text:
@@ -3290,36 +3387,23 @@ def extract_twitter(url: str) -> dict | None:
 
 
 def extract_info(url: str) -> dict | None:
-    if "tiktok.com" in url.lower():
-        tt_info = extract_tiktok(url)
-        if tt_info:
-            return tt_info
-
-    if "reddit.com" in url.lower() or "redd.it" in url.lower():
-        rd_info = extract_reddit(url)
-        if rd_info:
-            return rd_info
-
-    if "threads.net" in url.lower() or "threads.com" in url.lower():
-        th_info = extract_threads(url)
-        if th_info:
-            return th_info
-
-    if "instagram.com" in url.lower():
-        ig_info = extract_instagram(url)
-        if ig_info:
-            return ig_info
+    site = site_of(url)
+    if site is None:
         return None
+    if site == "instagram":
+        return extract_instagram(url)
 
-    if "facebook.com" in url.lower() or "fb.watch" in url.lower():
-        fb_info = extract_facebook(url)
-        if fb_info:
-            return fb_info
-
-    if any(k in url.lower() for k in ["twitter.com", "x.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com"]):
-        tw_info = extract_twitter(url)
-        if tw_info:
-            return tw_info
+    extractor = {
+        "tiktok": extract_tiktok,
+        "reddit": extract_reddit,
+        "threads": extract_threads,
+        "facebook": extract_facebook,
+        "twitter": extract_twitter,
+    }.get(site)
+    if extractor:
+        site_info = extractor(url)
+        if site_info:
+            return site_info
 
     info = ytdlp_extract(url)
     if info is not None:
@@ -3543,21 +3627,33 @@ async def cloud_upload_via_worker(
 # Telegram UI & Keyboards
 # ---------------------------------------------------------------------------
 
-def get_main_keyboard() -> InlineKeyboardMarkup:
+def get_main_keyboard(user=None) -> InlineKeyboardMarkup:
     keyboard = [
-        [
-            InlineKeyboardButton("🍪 Status Cookies", callback_data="btn_cookie_status"),
-            InlineKeyboardButton("📖 Panduan Cookies", callback_data="btn_cookie_guide"),
-        ],
         [
             InlineKeyboardButton("🤖 Model AI Terbaru", callback_data="btn_ai_models"),
             InlineKeyboardButton("ℹ️ Daftar Fitur", callback_data="btn_help_features"),
         ],
-        [
-            InlineKeyboardButton("🗑️ Hapus Cookies Saya", callback_data="btn_cookie_clear"),
-        ],
     ]
+    if is_owner(user):
+        keyboard.insert(0, [
+            InlineKeyboardButton("🍪 Status Cookies", callback_data="btn_cookie_status"),
+            InlineKeyboardButton("📖 Panduan Cookies", callback_data="btn_cookie_guide"),
+        ])
+        keyboard.append([InlineKeyboardButton("🗑️ Hapus Cookies Saya", callback_data="btn_cookie_clear")])
     return InlineKeyboardMarkup(keyboard)
+
+
+COOKIES_BY_ADMIN = "🍪 Cookies diurus admin bot. Kamu nggak perlu setting apa-apa, langsung kirim link aja di grup."
+
+
+async def private_chat_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs before every handler: private chat is for the owner only. Groups pass straight through."""
+    chat = update.effective_chat
+    if chat is None or chat.type != ChatType.PRIVATE or is_owner(update.effective_user):
+        return
+    if update.message and (update.message.text or "").startswith("/start"):
+        context.application.create_task(update.message.reply_text("👋 Bot ini cuma melayani grup yang sudah diizinkan. Kirim link-nya di grup ya."))
+    raise ApplicationHandlerStop
 
 
 # ---------------------------------------------------------------------------
@@ -3601,7 +3697,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• 📘 **Facebook** (`video`, `reels`, `photo`, `album`)\n\n"
         "👇 **Gunakan tombol di bawah untuk melihat menu dan panduan:**"
     )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=get_main_keyboard())
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=get_main_keyboard(update.effective_user))
 
 
 async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3784,6 +3880,9 @@ async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
         return
+    if not is_owner(user):
+        await update.effective_message.reply_text(COOKIES_BY_ADMIN)
+        return
     text, reply_markup = render_cookie_menu(user.id)
     await update.effective_message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=reply_markup)
 
@@ -3842,7 +3941,7 @@ def fetch_ai_models_sync() -> list[dict]:
     """Fetch latest AI models for Google Gemini, Anthropic Claude, and OpenAI via OpenRouter public API."""
     try:
         url = "https://openrouter.ai/api/v1/models"
-        resp = HTTP_SESSION.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        resp = HTTP_SESSION.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
         if resp.status_code != 200:
             log.warning("OpenRouter models API returned status %d", resp.status_code)
             return []
@@ -3862,12 +3961,18 @@ def fetch_ai_models_sync() -> list[dict]:
                 continue
             for prefix, prov_name in provider_map.items():
                 if mid.startswith(prefix):
+                    arch = m.get("architecture") or {}
+                    top_prov = m.get("top_provider") or {}
                     results.append({
                         "id": mid,
                         "canonical_slug": m.get("canonical_slug") or "",
+                        "alias_target": m.get("alias_target"),
                         "provider": prov_name,
                         "name": m.get("name") or mid,
                         "context_length": m.get("context_length"),
+                        "max_completion_tokens": top_prov.get("max_completion_tokens"),
+                        "modality": arch.get("modality") or "",
+                        "pricing": m.get("pricing") or {},
                         "description": m.get("description") or "",
                         "created_timestamp": m.get("created") or 0,
                     })
@@ -3878,9 +3983,48 @@ def fetch_ai_models_sync() -> list[dict]:
         return []
 
 
+def fetch_openrouter_full_description_sync(model_id: str, fallback: str = "") -> str:
+    """Fetch untruncated model description from OpenRouter model page JSON-LD.
+
+    OpenRouter's /api/v1/models endpoint hard-truncates descriptions around ~190-205 chars
+    ending in '...'. The model page itself exposes the full description in SoftwareApplication
+    JSON-LD. Only called for genuinely new models so regular polling stays lightweight.
+    """
+    fallback = (fallback or "").strip()
+    if not model_id:
+        return fallback
+    try:
+        url = f"https://openrouter.ai/{model_id}"
+        resp = HTTP_SESSION.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            log.warning("OpenRouter model page %s returned status %d", model_id, resp.status_code)
+            return fallback
+        for blk in re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', resp.text, re.S):
+            try:
+                obj = json.loads(html.unescape(blk))
+            except Exception:
+                continue
+            items = obj if isinstance(obj, list) else [obj]
+            for item in items:
+                if isinstance(item, dict) and item.get("@type") == "SoftwareApplication":
+                    full_desc = (item.get("description") or "").strip()
+                    if full_desc and len(full_desc) >= len(fallback.rstrip(".")):
+                        return full_desc
+    except Exception as e:
+        log.warning("fetch_openrouter_full_description_sync error for %s: %s", model_id, e)
+    return fallback
+
+
 def is_genuinely_new_ai_model(model: dict, now: float, known_ids: set[str]) -> tuple[bool, str]:
     """Verify that an unseen OpenRouter catalog entry is genuinely newly released, not an old backfill, dated snapshot, or alias."""
     mid = model.get("id") or ""
+    if model.get("alias_target"):
+        return False, "explicit alias_target"
+
     created_ts = int(model.get("created_timestamp") or 0)
     if created_ts <= 0:
         return False, "missing created_timestamp"
@@ -3937,15 +4081,84 @@ def sync_and_detect_new_ai_models() -> tuple[list[dict], bool]:
                         log.info("AI Model Watcher: recorded %s without alerting (%s)", mid, reason)
                 known_ids.add(mid)
         DB.commit()
+
+    # Enrich genuinely new models with full untruncated descriptions outside DB_LOCK
+    if new_models:
+        updated_descs = []
+        for m in new_models:
+            api_desc = (m.get("description") or "").strip()
+            full_desc = fetch_openrouter_full_description_sync(m["id"], fallback=api_desc)
+            if full_desc and full_desc != api_desc:
+                m["description"] = full_desc
+                updated_descs.append((full_desc, m["id"]))
+        if updated_descs:
+            with DB_LOCK:
+                DB.executemany("UPDATE known_ai_models SET description = ? WHERE id = ?", updated_descs)
+                DB.commit()
+
     return new_models, is_initial_seed
+
+
+def format_ai_pricing(pricing: dict) -> str:
+    if not isinstance(pricing, dict) or not pricing:
+        return ""
+    try:
+        prompt = float(pricing.get("prompt") or 0)
+        completion = float(pricing.get("completion") or 0)
+        req_price = float(pricing.get("request") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if prompt > 0 or completion > 0:
+        return f"${prompt * 1_000_000:g}/1M in • ${completion * 1_000_000:g}/1M out"
+    if req_price > 0:
+        return f"${req_price:g}/request"
+    return ""
+
+
+def _truncate_clean(text: str, max_len: int) -> str:
+    """Truncate text at a sentence or word boundary without cutting words in half."""
+    if len(text) <= max_len:
+        return text
+    chunk = text[:max_len]
+    # Prefer ending at a sentence boundary if reasonably close to the limit
+    sent_idx = max(chunk.rfind(". "), chunk.rfind("! "), chunk.rfind("? "))
+    if sent_idx >= int(max_len * 0.6):
+        return chunk[:sent_idx + 1].strip()
+    word_idx = chunk.rfind(" ")
+    if word_idx > 0:
+        return chunk[:word_idx].rstrip(" ,;:") + "…"
+    return chunk.rstrip() + "…"
+
+
+def format_ai_description_html(desc: str, max_len: int = 2500) -> str:
+    """Safely render description as Telegram HTML, converting Markdown links and avoiding mid-word cutoff."""
+    desc = _truncate_clean((desc or "").strip(), max_len)
+    if not desc:
+        return ""
+    link_re = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+    parts = []
+    pos = 0
+    for match in link_re.finditer(desc):
+        if match.start() > pos:
+            parts.append(html.escape(desc[pos:match.start()]))
+        label = html.escape(match.group(1))
+        url = html.escape(match.group(2), quote=True)
+        parts.append(f'<a href="{url}">{label}</a>')
+        pos = match.end()
+    if pos < len(desc):
+        parts.append(html.escape(desc[pos:]))
+    return "".join(parts)
 
 
 def format_new_model_alert(model: dict) -> str:
     prov_icon = "🟢" if "Google" in model["provider"] else ("🟣" if "Claude" in model["provider"] else "🔵")
     ctx = f"{model['context_length']:,} tokens" if model.get("context_length") else "N/A"
-    desc = model.get("description", "").strip()
-    if len(desc) > 200:
-        desc = desc[:197] + "..."
+    max_out = model.get("max_completion_tokens")
+    max_out_line = f"\n📤 <b>Max Output:</b> <code>{max_out:,} tokens</code>" if max_out else ""
+    modality = (model.get("modality") or "").strip()
+    modality_line = f"\n🔀 <b>Modality:</b> <code>{html.escape(modality)}</code>" if modality else ""
+    pricing_str = format_ai_pricing(model.get("pricing") or {})
+    pricing_line = f"\n💵 <b>Harga:</b> <code>{html.escape(pricing_str)}</code>" if pricing_str else ""
 
     created_ts = int(model.get("created_timestamp") or 0)
     date_line = ""
@@ -3953,15 +4166,20 @@ def format_new_model_alert(model: dict) -> str:
         rel_date = time.strftime("%d %b %Y", time.localtime(created_ts))
         date_line = f"\n📅 <b>Dirilis:</b> <code>{html.escape(rel_date)}</code>"
 
+    model_url = f"https://openrouter.ai/{html.escape(model['id'], quote=True)}"
     msg = (
         f"🚨 <b>MODEL AI BARU TERDETEKSI!</b>\n\n"
         f"{prov_icon} <b>Provider:</b> {html.escape(model['provider'])}\n"
         f"🏷️ <b>Model:</b> {html.escape(model['name'])}\n"
         f"🆔 <code>{html.escape(model['id'])}</code>\n"
-        f"🧠 <b>Context Window:</b> <code>{ctx}</code>{date_line}"
+        f"🧠 <b>Context Window:</b> <code>{ctx}</code>"
+        f"{max_out_line}{modality_line}{pricing_line}{date_line}"
     )
-    if desc:
-        msg += f"\n\n📝 <i>{html.escape(desc)}</i>"
+
+    desc_html = format_ai_description_html(model.get("description") or "")
+    if desc_html:
+        msg += f"\n\n📝 <i>{desc_html}</i>"
+    msg += f'\n\n🔗 <a href="{model_url}">Detail di OpenRouter</a>'
     return msg
 
 
@@ -4022,7 +4240,12 @@ async def ai_model_watcher_task(bot):
                     text = format_new_model_alert(m)
                     for cid in chats:
                         try:
-                            await bot.send_message(chat_id=cid, text=text, parse_mode=ParseMode.HTML)
+                            await bot.send_message(
+                                chat_id=cid,
+                                text=text,
+                                parse_mode=ParseMode.HTML,
+                                **get_no_preview_kwargs(),
+                            )
                             await asyncio.sleep(0.5)
                         except Exception as e_send:
                             log.warning("Failed to send AI model alert to %s: %s", cid, e_send)
@@ -4067,7 +4290,11 @@ async def checkai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.edit_text(f"🚨 Ditemukan <b>{len(new_models)}</b> model AI baru!", parse_mode=ParseMode.HTML)
         for m in new_models:
             alert_text = format_new_model_alert(m)
-            await message.reply_text(alert_text, parse_mode=ParseMode.HTML)
+            await message.reply_text(
+                alert_text,
+                parse_mode=ParseMode.HTML,
+                **get_no_preview_kwargs(),
+            )
     else:
         await status_msg.edit_text("✅ Belum ada model AI baru yang dirilis. Semua model Gemini, Claude, dan ChatGPT sudah up-to-date!")
 
@@ -4075,8 +4302,27 @@ async def checkai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
-    await query.answer()
     user = query.from_user
+    if data.startswith("btn_cookie") and data != "btn_cookie_clear" and not is_owner(user):
+        await query.answer(COOKIES_BY_ADMIN, show_alert=True)
+        return
+    if data.startswith("orig:"):
+        await send_original_photo(query, data.split(":", 1)[1], context.bot)
+        return
+    if data.startswith(("yt_aud:", "yt_vid:")):
+        choice, token = data.split(":", 1)
+        session = PENDING_YOUTUBE_MUSIC.pop(token, None)
+        if not session:
+            await query.answer("Pilihannya sudah dipakai atau kedaluwarsa. Kirim ulang link-nya ya.", show_alert=True)
+            return
+        spawn(query.answer())
+        if choice == "yt_aud":
+            await send_youtube_music(session, query.message, context)
+        else:
+            spawn(_delete_quietly(query.message))
+            await process_link(session["video_url"], session["message"], context, info_task=session["info_task"])
+        return
+    await query.answer()
 
     if data == "btn_main_menu":
         user_name = user.first_name if user else "User"
@@ -4093,7 +4339,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "• 📘 **Facebook** (`video`, `reels`, `photo`, `album`)\n\n"
             "👇 **Gunakan tombol di bawah untuk navigasi cepat:**"
         )
-        await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=get_main_keyboard())
+        await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=get_main_keyboard(user))
 
     elif data == "btn_cookie_status":
         text, reply_markup = render_cookie_menu(user.id)
@@ -4370,8 +4616,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         urls = [u for u in all_urls if looks_supported(u)]
         if urls:
             log.info("Incoming PM media link from %s: %s", user_info, urls)
-            for url in urls:
-                await process_link(url, message, context)
+            await process_links(urls, message, context)
             return
 
         # Silently ignore casual chat in DM
@@ -4403,12 +4648,172 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     USER_LAST_SEEN[user_id] = now
     log.info("Incoming group message from %s | %s: %s", user_info, chat_info, text)
 
-    for url in urls:
-        await process_link(url, message, context)
+    await process_links(urls, message, context)
+
+
+async def process_links(urls: list[str], message, context: ContextTypes.DEFAULT_TYPE):
+    """Process every distinct post of one message, three at a time."""
+    limit = asyncio.Semaphore(3)
+
+    async def _one(url: str):
+        async with limit:
+            await process_link(url, message, context)
+
+    await asyncio.gather(*(_one(u) for u in {cache_key(u): u for u in reversed(urls)}.values()))
 
 
 PENDING_AUDIO_DOWNLOADS: dict[str, dict] = {}
 PENDING_PHOTO_VIDEO_CONVERSIONS: dict[str, dict] = {}
+PENDING_YOUTUBE_MUSIC: dict[str, dict] = {}
+YOUTUBE_MUSIC_WAIT = 120  # seconds the music/video buttons stay available
+
+
+def youtube_music_track(url: str) -> str | None:
+    """Return the video ID when the link is one YouTube Music track (not a playlist or artist page)."""
+    if (urlparse(url).hostname or "").lower() != "music.youtube.com":
+        return None
+    site, _, video_id = cache_key(url).partition(":")
+    return video_id if site == "youtube" else None
+
+
+async def fetch_info(url: str) -> dict | None:
+    async with PROCESS_LOCK:
+        t_extract = time.monotonic()
+        info = await asyncio.to_thread(extract_info, url)
+        log.info("⏱ ekstraksi %.1fs %s", time.monotonic() - t_extract, url)
+        return info
+
+
+async def prompt_music_or_video(url: str, message):
+    """Ask what to send. The link is analysed meanwhile, so nothing is left to wait for after the tap."""
+    video_id = youtube_music_track(url)
+    session = {
+        "url": url,
+        "video_url": f"https://www.youtube.com/watch?v={video_id}",
+        "audio_key": f"youtube-audio:{video_id}",
+        "message": message,
+        "info_task": None,
+    }
+    if not (cache_get(session["audio_key"]) and cache_get(session["video_url"])):
+        session["info_task"] = spawn(fetch_info(url))
+    token = secrets.token_hex(6)
+    PENDING_YOUTUBE_MUSIC[token] = session
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🎵 Musik", callback_data=f"yt_aud:{token}"),
+        InlineKeyboardButton("🎬 Video", callback_data=f"yt_vid:{token}"),
+    ]])
+    try:
+        prompt = await message.reply_text("Mau dikirim sebagai musik atau video?", reply_markup=markup)
+    except Exception as e:
+        PENDING_YOUTUBE_MUSIC.pop(token, None)
+        log.warning("Could not send music/video choice for %s: %s", url, e)
+        return
+
+    async def _expire():
+        await asyncio.sleep(YOUTUBE_MUSIC_WAIT)
+        if PENDING_YOUTUBE_MUSIC.pop(token, None):
+            await _delete_quietly(prompt)
+    spawn(_expire())
+
+
+async def _delete_quietly(msg):
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
+async def _edit_quietly(msg, text: str):
+    try:
+        await msg.edit_text(text)
+    except Exception:
+        pass
+
+
+async def send_youtube_music(session: dict, prompt, context: ContextTypes.DEFAULT_TYPE):
+    url = session["url"]
+    status_edit = spawn(_edit_quietly(prompt, "⏳ Mengambil musiknya..."))
+    try:
+        await asyncio.wait_for(_send_youtube_music(session, prompt, context), timeout=LINK_TIMEOUT)
+    except Exception as e:
+        log.warning("Sending music failed for %s: %s", url, e or type(e).__name__)
+        await status_edit  # otherwise a late "⏳" could overwrite this message
+        await _edit_quietly(prompt, f"⚠️ Maaf, musiknya gagal diambil. Link asli: {url}")
+
+
+async def _send_youtube_music(session: dict, prompt, context: ContextTypes.DEFAULT_TYPE):
+    """Send the original m4a track: no video, no conversion."""
+    started = time.monotonic()
+    url, message, audio_key = session["url"], session["message"], session["audio_key"]
+    cached = cache_get(audio_key)
+    if cached and await resend_cached(cached, message, audio_key, None):
+        await _delete_quietly(prompt)
+        return
+
+    info = await session["info_task"] if session["info_task"] else await fetch_info(url)
+    if not info:
+        raise RuntimeError("no extractor result")
+
+    caption = f'via <a href="{html.escape(url)}">YouTube Music</a>'
+    fallback = {"url": url, "cache_url": audio_key, "clean_url": session["video_url"], "chat_id": message.chat_id, "orig_msg_id": message.message_id, "caption": caption, "info": info}
+    if (info.get("duration") or 0) > 3000:
+        # At ~128 kbps, about 50 minutes is all that fits in 50 MB: longer mixes need the smaller MP3.
+        await execute_pending_audio_download(fallback, context.bot, prompt)
+        return
+
+    temp_id = time.time_ns()
+    temp_dir = get_fast_temp_dir()
+    thumb_task = spawn(fetch_thumbnail(f"https://i.ytimg.com/vi/{audio_key.split(':', 1)[1]}/mqdefault.jpg"))
+    try:
+        cmd = [
+            "yt-dlp", "--no-playlist", "--no-warnings",
+            "-f", "ba[ext=m4a]/ba",
+            "-x", "--audio-format", "m4a",  # m4a in, m4a out: ffmpeg only copies the stream
+            "--http-chunk-size", "10M",
+            "--extractor-args", "youtube:player_client=default,ios",
+            "-o", os.path.join(temp_dir, f"dl_{temp_id}.%(ext)s"),
+        ]
+        cmd.extend(await asyncio.to_thread(ytdlp_source_args, session["video_url"], info, temp_dir, temp_id))
+        proc = await run_ytdlp(cmd, timeout=90)
+        path = os.path.join(temp_dir, f"dl_{temp_id}.m4a")
+        if not os.path.isfile(path):
+            raise RuntimeError(f"yt-dlp code {proc.returncode}: {proc.stderr.strip()[-300:]}")
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        if size_mb > 49:
+            await execute_pending_audio_download(fallback, context.bot, prompt)
+            return
+        downloaded = time.monotonic()
+
+        title = info.get("track") or info.get("title") or "Audio"
+        artist = ", ".join(info.get("artists") or []) or info.get("artist") or re.sub(r" - Topic$", "", info.get("uploader") or "")
+        with open(path, "rb") as f:
+            sent = await context.bot.send_audio(
+                chat_id=message.chat_id,
+                audio=f,
+                filename=re.sub(r'[\\/:*?"<>|\r\n]+', " ", f"{artist} - {title}" if artist else title)[:120] + ".m4a",
+                title=title,
+                performer=artist or None,
+                duration=int(info["duration"]) if info.get("duration") else None,
+                thumbnail=await thumb_task,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_to_message_id=message.message_id,
+                allow_sending_without_reply=True,
+                read_timeout=120.0,
+                write_timeout=120.0,
+            )
+        if sent.audio:
+            cache_set(audio_key, "audio", sent.audio.file_id, caption)
+        done = time.monotonic()
+        log.info("⏱ musik %.1f MB: unduh %.1fs, unggah %.1fs, total %.1fs %s", size_mb, downloaded - started, done - downloaded, done - started, url)
+        await _delete_quietly(prompt)
+    finally:
+        for name in os.listdir(temp_dir):
+            if name.startswith(f"dl_{temp_id}") or name == f"info_{temp_id}.json":
+                try:
+                    os.remove(os.path.join(temp_dir, name))
+                except OSError:
+                    pass
 
 
 async def prompt_photo_music_conversion(
@@ -4483,6 +4888,58 @@ async def prompt_photo_music_conversion(
         asyncio.create_task(_auto_expire_pv(token, target_msg))
     except Exception as e:
         log.warning("Could not send photo+music prompt for %s: %s", url, e)
+
+
+ORIGINAL_BUTTON = os.environ.get("ORIGINAL_BUTTON", "1") != "0"
+ORIGINAL_PHOTOS: dict[str, dict] = {}
+
+
+def spawn(coro) -> asyncio.Task:
+    """Run a coroutine in the background while keeping a reference to it."""
+    task = asyncio.create_task(coro)
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
+    return task
+
+
+async def attach_original_button(bot, chat_id: int, message_id: int, media_url: str, page_url: str):
+    """Telegram always recompresses photos. Add a button that sends the untouched file, after the photo is delivered."""
+    token = secrets.token_hex(6)
+    ORIGINAL_PHOTOS[token] = {"media_url": media_url, "page_url": page_url}
+    while len(ORIGINAL_PHOTOS) > 500:
+        ORIGINAL_PHOTOS.pop(next(iter(ORIGINAL_PHOTOS)))
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("📎 File asli (tanpa kompresi)", callback_data=f"orig:{token}")]])
+    try:
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=markup)
+    except Exception as e:
+        ORIGINAL_PHOTOS.pop(token, None)
+        log.debug("Could not attach original-file button for %s: %s", page_url, e)
+
+
+async def send_original_photo(query, token: str, bot):
+    item = ORIGINAL_PHOTOS.pop(token, None)
+    if not item:
+        await query.answer("File aslinya sudah kedaluwarsa. Kirim ulang link-nya ya.", show_alert=True)
+        return
+    await query.answer("Mengirim file asli...")
+    try:
+        r = await asyncio.to_thread(HTTP_SESSION.get, item["media_url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        if r.status_code != 200 or not r.content:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        head = r.content[:12]
+        ext = "png" if head.startswith(b"\x89PNG") else "webp" if head[8:12] == b"WEBP" else "gif" if head.startswith(b"GIF8") else "jpg"
+        await bot.send_document(
+            chat_id=query.message.chat.id,
+            document=r.content,
+            filename=f"{detect_platform_name(item['page_url'])}_{token}.{ext}",
+            reply_to_message_id=query.message.message_id,
+            read_timeout=120.0,
+            write_timeout=120.0,
+        )
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception as e:
+        log.warning("Sending original photo failed for %s: %s", item["page_url"], e)
+        ORIGINAL_PHOTOS[token] = item
 
 
 def _probe_audio_duration(file_path: str) -> float:
@@ -4828,6 +5285,111 @@ async def prompt_large_video_audio_fallback(
     return True
 
 
+def ytdlp_source_args(url: str, info: dict | None, temp_dir: str, temp_id: int) -> list[str]:
+    """Tell the yt-dlp CLI what to download (the caller deletes info_<temp_id>.json afterwards).
+
+    When yt-dlp already analysed the link, hand that result over instead of a URL so the page is not
+    extracted a second time. The generic extractor stays off: this process has no network guard.
+    """
+    args = ["--ies", "default,-generic"]
+    if info and info.get("extractor_key") and info.get("formats"):
+        path = os.path.join(temp_dir, f"info_{temp_id}.json")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(info, f, default=str)
+            return args + ["--load-info-json", path]
+        except (OSError, TypeError, ValueError) as e:
+            log.warning("Could not write info json for %s: %s", url, e)
+    # Short/share links have no yt-dlp extractor of their own: resolve them through the guarded session.
+    if re.search(r"//(?:v\.)?redd\.it/|//pin\.it/|/r/[^/]+/s/|//fb\.watch/|facebook\.com/share/", url):
+        try:
+            with HTTP_SESSION.get(url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=6) as r:
+                if site_of(r.url):
+                    url = r.url
+        except requests.RequestException as e:
+            log.debug("Could not resolve short link %s: %s", url, e)
+    return args + [url]
+
+
+_YTDLP_BOOT = (
+    "import sys, json, yt_dlp\n"
+    "yt_dlp.YoutubeDL({'quiet': True}).close()\n"
+    "args = sys.stdin.readline()\n"
+    "if args: yt_dlp.main(json.loads(args))"
+)
+_ytdlp_standby: list[asyncio.subprocess.Process] = []
+
+
+async def _start_ytdlp() -> asyncio.subprocess.Process:
+    pipe = asyncio.subprocess.PIPE
+    return await asyncio.create_subprocess_exec(sys.executable, "-c", _YTDLP_BOOT, stdin=pipe, stdout=pipe, stderr=pipe, start_new_session=True)
+
+
+async def prepare_ytdlp():
+    """Keep one yt-dlp process loaded and idle (~55 MB), so a download skips the slow Python + yt-dlp startup."""
+    if not _ytdlp_standby:
+        try:
+            _ytdlp_standby.append(await _start_ytdlp())
+        except OSError as e:
+            log.warning("Could not start standby yt-dlp: %s", e)
+
+
+async def run_ytdlp(cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """Run a yt-dlp command line. On timeout or cancellation its aria2c/ffmpeg children are killed too."""
+    proc = _ytdlp_standby.pop() if _ytdlp_standby else None
+    if proc is None or proc.returncode is not None:
+        proc = await _start_ytdlp()
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(json.dumps(cmd[1:]).encode() + b"\n"), timeout)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise
+    finally:
+        spawn(prepare_ytdlp())
+    return subprocess.CompletedProcess(cmd, proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
+
+
+async def fetch_thumbnail(url: str) -> bytes | None:
+    try:
+        r = await asyncio.to_thread(HTTP_SESSION.get, url, headers={"User-Agent": "Mozilla/5.0"}, timeout=3)
+        return r.content if r.status_code == 200 else None
+    except requests.RequestException:
+        return None
+
+
+def pick_ytdlp_format(info: dict | None, limit: int = 49 * 1024 * 1024) -> tuple[str | None, float | None]:
+    """Choose the best original video+audio pair that fits Telegram's 50 MB, using sizes yt-dlp already reported.
+
+    Returns (format, None) when something fits, (None, size_mb) when nothing HD fits,
+    and (None, None) when the sizes are unknown. Nothing is ever re-encoded.
+    """
+    def size(f):
+        return f.get("filesize") or (f.get("filesize_approx") or 0) * 1.05
+
+    def short_side(f):
+        return min(f.get("width") or 0, f.get("height") or 0) or f.get("height") or 0
+
+    formats = (info or {}).get("formats") or []
+    videos = [f for f in formats if f.get("url") and f.get("ext") == "mp4" and f.get("vcodec") not in (None, "none") and f.get("acodec") in (None, "none")]
+    audios = [f for f in formats if f.get("url") and f.get("ext") == "m4a" and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none") and size(f)]
+    if not videos or not audios:
+        return None, None
+    audio = max(audios, key=lambda f: (f.get("language_preference") or -1, "drc" not in str(f.get("format_id")), f.get("abr") or f.get("tbr") or 0))
+    floor = min(720, max(short_side(f) for f in videos))
+    videos = [f for f in videos if short_side(f) >= floor]
+    if not all(size(f) for f in videos):
+        return None, None
+    fitting = [f for f in videos if size(f) + size(audio) <= limit]
+    if not fitting:
+        return None, (min(size(f) for f in videos) + size(audio)) / (1024 * 1024)
+    best = max(fitting, key=lambda f: (str(f.get("vcodec")).startswith("avc"), short_side(f), f.get("fps") or 0, f.get("tbr") or 0))
+    return f"{best['format_id']}+{audio['format_id']}", None
+
+
 async def execute_pending_audio_download(session: dict, bot, status_msg=None):
     """Execute audio extraction and send to chat after user clicks MP3 confirmation button."""
     url = session["url"]
@@ -4859,18 +5421,19 @@ async def execute_pending_audio_download(session: dict, bot, status_msg=None):
         "--audio-quality", audio_quality,
         "-o", os.path.join(temp_dir, f"dl_{temp_id}.%(ext)s"),
     ]
-    if has_active_cookies() and "instagram.com" in clean_target_url.lower():
+    if has_active_cookies() and site_of(clean_target_url) == "instagram":
         cmd_audio.extend(["--cookies", COOKIES_FILE_PATH])
-    if "youtube.com" in clean_target_url.lower() or "youtu.be" in clean_target_url.lower():
+    if site_of(clean_target_url) == "youtube":
         cmd_audio.extend(["--extractor-args", "youtube:player_client=default,ios"])
     else:
         cmd_audio.extend(get_aria2c_cmd_args())
-    cmd_audio.append(clean_target_url)
+    source_args = await asyncio.to_thread(ytdlp_source_args, clean_target_url, info, temp_dir, temp_id)
+    cmd_audio.extend(source_args)
 
     log.info("Starting requested yt-dlp audio download for %s (quality=%s)", clean_target_url, audio_quality)
     actual_file = None
     try:
-        proc_aud = await asyncio.to_thread(subprocess.run, cmd_audio, capture_output=True, text=True, timeout=180)
+        proc_aud = await run_ytdlp(cmd_audio, timeout=180)
         if proc_aud.returncode != 0:
             log.warning("yt-dlp requested audio failed (code %d) for %s: %s", proc_aud.returncode, clean_target_url, proc_aud.stderr.strip()[-300:])
 
@@ -4949,7 +5512,7 @@ async def execute_pending_audio_download(session: dict, bot, status_msg=None):
 
         file_id = sent.audio.file_id if (sent and sent.audio) else ""
         if file_id:
-            cache_set(url, "audio", file_id, caption)
+            cache_set(session.get("cache_url", url), "audio", file_id, caption)
             log.info("Successfully uploaded and cached requested audio for %s (file_id=%s)", url, file_id)
 
         if status_msg:
@@ -4967,7 +5530,7 @@ async def execute_pending_audio_download(session: dict, bot, status_msg=None):
                 pass
     finally:
         for f in os.listdir(temp_dir):
-            if f.startswith(f"dl_{temp_id}"):
+            if f.startswith(f"dl_{temp_id}") or f == f"info_{temp_id}.json":
                 try:
                     os.remove(os.path.join(temp_dir, f))
                 except OSError:
@@ -4992,8 +5555,8 @@ async def download_and_send_via_ytdlp(
         asyncio.create_task(_edit_dl_status())
 
     # Clean playlist / radio parameters from YouTube URL if any
-    is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
-    is_ig = "instagram.com" in url.lower()
+    is_yt = site_of(url) == "youtube"
+    is_ig = site_of(url) == "instagram"
     clean_target_url = (info.get("canonical_url") or url) if info else url
     if is_yt:
         m_short = re.search(r"youtube\.com/shorts/([A-Za-z0-9_-]+)", clean_target_url)
@@ -5030,15 +5593,16 @@ async def download_and_send_via_ytdlp(
 
     # Step 1: Pre-check duration or known filesize
     info_size = (info.get("filesize") or info.get("filesize_approx")) if info else None
+    fit_format, fit_mb = pick_ytdlp_format(info)
     is_oversized_precheck = False
     detected_mb = None
 
     if info and info.get("duration") and info["duration"] > 1800:
         is_oversized_precheck = True
         log.info("Media duration is %ds (>1800s). Prompting user for audio confirmation for %s", info["duration"], url)
-    elif info_size and info_size > 50 * 1024 * 1024:
+    elif fit_mb or (info_size and info_size > 50 * 1024 * 1024 and not fit_format):
         is_oversized_precheck = True
-        detected_mb = info_size / (1024 * 1024)
+        detected_mb = fit_mb or info_size / (1024 * 1024)
         log.info("Media info filesize is %.1fMB (>50MB). Prompting user for audio confirmation for %s", detected_mb, url)
 
     if is_oversized_precheck:
@@ -5060,6 +5624,9 @@ async def download_and_send_via_ytdlp(
             "bestvideo+bestaudio/"
             "best"
         )
+        if fit_format:
+            format_spec = f"{fit_format}/{format_spec}"
+        source_args = await asyncio.to_thread(ytdlp_source_args, clean_target_url, info, temp_dir, temp_id)
         cmd_video = [
             "yt-dlp",
             "--no-playlist",
@@ -5078,10 +5645,11 @@ async def download_and_send_via_ytdlp(
             cmd_video.extend(get_aria2c_cmd_args())
         if has_active_cookies() and is_ig:
             cmd_video.extend(["--cookies", COOKIES_FILE_PATH])
-        cmd_video.append(clean_target_url)
+        cmd_video.extend(source_args)
 
         log.info("Starting yt-dlp video download for %s", clean_target_url)
-        proc_v = await asyncio.to_thread(subprocess.run, cmd_video, capture_output=True, text=True, timeout=60)
+        thumb_task = spawn(fetch_thumbnail(info["thumbnail"])) if info and info.get("thumbnail") else None
+        proc_v = await run_ytdlp(cmd_video, timeout=60)
         if proc_v.returncode != 0:
             log.warning("yt-dlp video download returned code %d for %s: %s", proc_v.returncode, clean_target_url, proc_v.stderr.strip()[-300:])
         actual_file = find_completed_media(temp_dir, temp_id)
@@ -5104,8 +5672,8 @@ async def download_and_send_via_ytdlp(
                 cmd_fallback.extend(get_aria2c_cmd_args())
             if has_active_cookies() and is_ig:
                 cmd_fallback.extend(["--cookies", COOKIES_FILE_PATH])
-            cmd_fallback.append(clean_target_url)
-            proc_fb = await asyncio.to_thread(subprocess.run, cmd_fallback, capture_output=True, text=True, timeout=60)
+            cmd_fallback.extend(source_args)
+            proc_fb = await run_ytdlp(cmd_fallback, timeout=60)
             if proc_fb.returncode != 0:
                 log.warning("yt-dlp fallback download returned code %d for %s: %s", proc_fb.returncode, clean_target_url, proc_fb.stderr.strip()[-300:])
             actual_file = find_completed_media(temp_dir, temp_id)
@@ -5148,8 +5716,8 @@ async def download_and_send_via_ytdlp(
                 cmd_audio.extend(get_aria2c_cmd_args())
             if has_active_cookies() and is_ig:
                 cmd_audio.extend(["--cookies", COOKIES_FILE_PATH])
-            cmd_audio.append(clean_target_url)
-            proc_a = await asyncio.to_thread(subprocess.run, cmd_audio, capture_output=True, text=True, timeout=120)
+            cmd_audio.extend(source_args)
+            proc_a = await run_ytdlp(cmd_audio, timeout=120)
             if proc_a.returncode != 0:
                 log.warning("yt-dlp audio download returned code %d for %s: %s", proc_a.returncode, clean_target_url, proc_a.stderr.strip()[-300:])
             actual_file = find_completed_media(temp_dir, temp_id)
@@ -5189,10 +5757,12 @@ async def download_and_send_via_ytdlp(
             )
 
         if status_msg:
-            try:
-                await status_msg.edit_text("⏳ Sedang mengunggah media ke Telegram...")
-            except Exception:
-                pass
+            async def _edit_up_status():
+                try:
+                    await status_msg.edit_text("⏳ Sedang mengunggah media ke Telegram...")
+                except Exception:
+                    pass
+            spawn(_edit_up_status())  # the upload does not wait for this
 
         # Probe media: inspect width, height, duration, thumbnail
         w, h, dur, thumb_bytes = None, None, None, None
@@ -5212,14 +5782,9 @@ async def download_and_send_via_ytdlp(
             h = h or h_p
             dur = dur or dur_p
             thumb_bytes = tb_p
-        elif info and info.get("thumbnail"):
-            # Fetch thumbnail image directly from URL instead of slow ffmpeg frame decode
-            try:
-                r_th = await asyncio.to_thread(HTTP_SESSION.get, info["thumbnail"], headers={"User-Agent": "Mozilla/5.0"}, timeout=3)
-                if r_th.status_code == 200 and r_th.content:
-                    thumb_bytes = r_th.content
-            except Exception:
-                pass
+        elif thumb_task:
+            # Fetched while the video was downloading, instead of a slow ffmpeg frame decode
+            thumb_bytes = await thumb_task
 
         if not thumb_bytes and (w and h):
             # Fallback to ffmpeg thumbnail only if still no thumbnail
@@ -5287,22 +5852,27 @@ async def download_and_send_via_ytdlp(
         return False
     finally:
         for f in os.listdir(temp_dir):
-            if f.startswith(f"dl_{temp_id}"):
+            if f.startswith(f"dl_{temp_id}") or f == f"info_{temp_id}.json":
                 try:
                     os.remove(os.path.join(temp_dir, f))
                 except OSError:
                     pass
 
 
-async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
+async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE, info_task: asyncio.Task | None = None):
     log.info("Processing link: %s", url)
+    started = time.monotonic()
+
+    if youtube_music_track(url):
+        await prompt_music_or_video(url, message)
+        return
 
     # Fast-path cache hit: skip sending/deleting status placeholder completely (~1.4s faster)
     cached = cache_get(url)
     if cached:
         log.info("Cache hit (fast path) for %s", url)
-        await resend_cached(cached, message, url, None)
-        return
+        if await resend_cached(cached, message, url, None):
+            return
 
     # Send status message concurrently with extraction so ~700ms Telegram RTT does not delay extract_info()
     async def _send_status_msg():
@@ -5337,13 +5907,14 @@ async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
         log.debug("send_chat_action notice: %s", e)
 
     try:
-        # Hard watchdog timeout: max 85 seconds per link to prevent hung/stuck state
+        # Hard watchdog per link. Must outlast one full download plus a ~49 MB upload from a home connection.
         await asyncio.wait_for(
-            _process_link_internal(url, message, context, status_task=status_task),
-            timeout=85.0
+            _process_link_internal(url, message, context, status_task=status_task, info_task=info_task),
+            timeout=LINK_TIMEOUT
         )
+        log.info("⏱ total %.1fs %s", time.monotonic() - started, url)
     except asyncio.TimeoutError:
-        log.warning("process_link watchdog timed out after 85s for %s", url)
+        log.warning("process_link watchdog timed out after %.0fs for %s", LINK_TIMEOUT, url)
         status_msg = await _await_status_task()
         if status_msg:
             try:
@@ -5360,7 +5931,7 @@ async def process_link(url: str, message, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
 
-async def _process_link_internal(url: str, message, context: ContextTypes.DEFAULT_TYPE, status_msg=None, status_task=None):
+async def _process_link_internal(url: str, message, context: ContextTypes.DEFAULT_TYPE, status_msg=None, status_task=None, info_task=None):
     async def _resolve_status():
         nonlocal status_msg
         if status_msg is None and status_task is not None:
@@ -5371,15 +5942,21 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
         return status_msg
 
     try:
+        info = await info_task if info_task else None  # analysed while the user was choosing
         async with PROCESS_LOCK:
+            if site_of(url) == "tiktok":
+                await asyncio.to_thread(resolve_tiktok_short, url)  # extract_tiktok reuses the result
             cached = cache_get(url)
             if cached:
                 log.info("Cache hit after lock for %s", url)
                 await _resolve_status()
-                await resend_cached(cached, message, url, status_msg)
-                return
+                if await resend_cached(cached, message, url, status_msg):
+                    return
 
-            info = await asyncio.to_thread(extract_info, url)
+            if info is None:
+                t_extract = time.monotonic()
+                info = await asyncio.to_thread(extract_info, url)
+                log.info("⏱ ekstraksi %.1fs %s", time.monotonic() - t_extract, url)
             if COURTESY_DELAY > 0:
                 await asyncio.sleep(COURTESY_DELAY)
 
@@ -5387,30 +5964,22 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
 
         if info is None:
             log.warning("No extractor worked for %s", url)
-            if "instagram.com" in url.lower():
-                bot_user = await context.bot.get_me()
-                pm_url = f"https://t.me/{bot_user.username}?start=cookies" if bot_user.username else None
-
+            if site_of(url) == "instagram":
                 group_text = (
-                    "😅 **Njir gapunya cookies, dev-nya males setting!** 😂\n\n"
-                    "Set cookies-mu di PM bot dong biar konten ini bisa kebuka.\n"
-                    "🔒 **Aman**, cookies kamu 100% rahasia & nggak bakal di-share.\n"
-                    "🌐 Tapi kontennya shared ya biar bisa dinikmati bareng-bareng! 🚀"
+                    "🔒 Konten Instagram ini nggak bisa diambil. Kemungkinan akunnya privat, dibatasi umur, "
+                    f"atau Instagram lagi membatasi akses.\nLink asli: {url}"
                 )
-                keyboard = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🍪 Set Cookies di PM", url=pm_url)]
-                ]) if pm_url else None
                 if status_msg:
-                    await status_msg.edit_text(group_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+                    await status_msg.edit_text(group_text)
                 else:
-                    await message.reply_text(group_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            elif "facebook.com" in url.lower() or "fb.watch" in url.lower():
+                    await message.reply_text(group_text)
+            elif site_of(url) == "facebook":
                 err_text = f"⚠️ Maaf, tidak dapat mengekstrak media dari link Facebook ini (konten mungkin bersifat privat, telah dihapus, atau memerlukan login Facebook). Link asli: {url}"
                 if status_msg:
                     await status_msg.edit_text(err_text)
                 else:
                     await message.reply_text(err_text)
-            elif any(k in url.lower() for k in ["tiktok.com", "douyin.com"]):
+            elif site_of(url) == "tiktok":
                 err_text = f"⚠️ Maaf, tidak dapat mengambil media dari link TikTok ini (video/foto mungkin bersifat privat, telah dihapus oleh pengunggah, atau server sedang membatasi akses). Link: {url}"
                 if status_msg:
                     await status_msg.edit_text(err_text)
@@ -5633,10 +6202,11 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
         if direct.get("thumbnail"):
             thumb_input = build_relay_url(direct["thumbnail"], "photo", "jpg")
 
-        log.info("Generated relay URL (kind=%s, ext=%s, w=%s, h=%s, dur=%s): %s", kind, ext, width, height, duration, relay_url)
+        log.info("Generated relay URL (kind=%s, ext=%s, w=%s, h=%s, dur=%s)", kind, ext, width, height, duration)
 
         file_id = ""
         was_edited = False
+        sent = cloud_res = None
 
         can_try_relay = not filesize or filesize <= MAX_RELAY_BYTES
 
@@ -5762,7 +6332,6 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
             except Exception as e:
                 if "Timed out" in str(e) or isinstance(e, TimedOut):
                     log.warning("Direct URL relay request timed out on client, Telegram server is processing the URL in background: %s", e)
-                    cache_set(url, kind, "pending", caption)
                     if status_msg:
                         try:
                             await status_msg.delete()
@@ -5880,6 +6449,9 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
         if file_id:
             cache_set(url, kind, file_id, caption)
             log.info("Successfully sent and cached media for %s (file_id=%s)", url, file_id)
+            sent_id = (cloud_res or {}).get("message_id") or getattr(sent, "message_id", None)
+            if kind == "photo" and ORIGINAL_BUTTON and sent_id:
+                spawn(attach_original_button(context.bot, message.chat_id, sent_id, direct["url"], url))
             if kind == "photo" and info.get("audio_url"):
                 await prompt_photo_music_conversion(url, [direct["url"]], info, message, caption)
 
@@ -5896,7 +6468,8 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                 pass
 
 
-async def resend_cached(cached: dict, message, url: str, status_msg=None):
+async def resend_cached(cached: dict, message, url: str, status_msg=None) -> bool:
+    """Send from cache. Returns False when Telegram rejects the cached file, so the caller fetches it again."""
     try:
         caption = cached.get("caption")
         
@@ -5915,7 +6488,7 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None):
                     **no_prev,
                 )
             log.info("Successfully resent cached text for %s", url)
-            return
+            return True
 
         if cached["kind"] == "album":
             media_list = []
@@ -5933,7 +6506,7 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None):
                 except Exception:
                     pass
             log.info("Successfully resent cached album for %s", url)
-            return
+            return True
 
         was_edited = False
         if status_msg:
@@ -5994,9 +6567,15 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None):
                     pass
 
         log.info("Successfully resent cached media for %s", url)
+        return True
+    except BadRequest as e:
+        log.info("Cached file rejected for %s (%s), fetching it again", url, e)
+        cache_delete(url)
+        return False
     except Exception as e:
+        # Timeout / network trouble: Telegram may still deliver it, so do not send a second copy.
         log.warning("Resend from cache failed for %s: %s", url, e)
-        await message.reply_text(f"(cache stale) Link asli: {url}")
+        return True
 
 
 async def periodic_maintenance_task():
@@ -6079,6 +6658,8 @@ async def post_init(application: Application):
     BACKGROUND_TASKS.add(task_ai)
     task_ai.add_done_callback(BACKGROUND_TASKS.discard)
 
+    spawn(prepare_ytdlp())
+
 
 # ---------------------------------------------------------------------------
 # Entrypoint
@@ -6098,10 +6679,11 @@ def main():
     tg_base_url = os.environ.get("TELEGRAM_API_BASE_URL", "").strip()
     builder = Application.builder().token(BOT_TOKEN)
     if tg_base_url:
+        # Same layout as api.telegram.org: <root>/bot<token>/method and <root>/file/bot<token>/path
         builder = (
             builder
             .base_url(tg_base_url)
-            .base_file_url(f"{tg_base_url}/file")
+            .base_file_url(f"{tg_base_url.removesuffix('/bot')}/file/bot")
         )
 
     # Active TCP Keep-Alive, TCP_MAXSEG (MSS 1200), and TCP_USER_TIMEOUT options to prevent
@@ -6131,6 +6713,7 @@ def main():
         .build()
     )
     app.add_error_handler(global_error_handler)
+    app.add_handler(TypeHandler(Update, private_chat_gate), group=-1)
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", start_command))
     app.add_handler(CommandHandler("ping", ping_command))
@@ -6145,9 +6728,9 @@ def main():
     app.add_handler(CommandHandler("pausecookies", pause_cookies_command))
     app.add_handler(CommandHandler("resumecookies", resume_cookies_command))
     app.add_handler(CommandHandler("clearcookies", clear_cookies_command))
-    app.add_handler(CommandHandler("aimodels", aimodels_command))
-    app.add_handler(CommandHandler("aiwatch", aimodels_command))
-    app.add_handler(CommandHandler("checkai", checkai_command))
+    app.add_handler(CommandHandler("aimodels", aimodels_command, block=False))
+    app.add_handler(CommandHandler("aiwatch", aimodels_command, block=False))
+    app.add_handler(CommandHandler("checkai", checkai_command, block=False))
     app.add_handler(CallbackQueryHandler(handle_callback_query, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))

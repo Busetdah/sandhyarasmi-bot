@@ -37,7 +37,7 @@ echo "Deploying $WORKER_FILE to Cloudflare Worker '$SCRIPT_NAME'..."
 
 RESPONSE=$(curl -s -X PUT "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/workers/scripts/$SCRIPT_NAME" \
   -H "Authorization: Bearer $CF_API_TOKEN" \
-  -F 'metadata={"main_module":"worker.js"};type=application/json' \
+  -F 'metadata={"main_module":"worker.js","keep_bindings":["plain_text","json","secret_text","secret_key"]};type=application/json' \
   -F "worker.js=@$WORKER_FILE;filename=worker.js;type=application/javascript+module")
 
 SUCCESS=$(echo "$RESPONSE" | grep -Eo '"success":\s*true' || true)
