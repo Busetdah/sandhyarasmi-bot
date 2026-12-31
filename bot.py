@@ -447,6 +447,12 @@ def init_db():
     except sqlite3.OperationalError:
         pass
     try:
+        conn.execute("ALTER TABLE cache ADD COLUMN full_html TEXT")
+        # Runs once, with the new column: older rows only kept the cut-off text, so fetch those posts again.
+        conn.execute("DELETE FROM cache WHERE kind != 'text' AND caption LIKE '%...</blockquote>%'")
+    except sqlite3.OperationalError:
+        pass
+    try:
         conn.execute("ALTER TABLE user_cookies ADD COLUMN is_enabled INTEGER DEFAULT 1")
     except sqlite3.OperationalError:
         pass
@@ -690,24 +696,24 @@ def cache_key(url: str) -> str:
 def cache_get(url: str):
     # The second value finds rows written before cache_key() existed.
     row = DB.execute(
-        "SELECT kind, file_id, caption FROM cache WHERE url IN (?, ?) ORDER BY created_at DESC LIMIT 1", (cache_key(url), url)
+        "SELECT kind, file_id, caption, full_html FROM cache WHERE url IN (?, ?) ORDER BY created_at DESC LIMIT 1", (cache_key(url), url)
     ).fetchone()
     if not row:
         return None
-    kind, file_id, caption = row[0], row[1], row[2] if len(row) > 2 else None
+    kind, file_id, caption, full_html = row
     if kind == "album":
         try:
             items = json.loads(file_id)
-            return {"kind": "album", "items": items, "caption": caption}
+            return {"kind": "album", "items": items, "caption": caption, "full_html": full_html}
         except Exception:
             return None
-    return {"kind": kind, "file_id": file_id, "caption": caption}
+    return {"kind": kind, "file_id": file_id, "caption": caption, "full_html": full_html}
 
 
-def cache_set(url: str, kind: str, file_id: str, caption: str | None = None):
+def cache_set(url: str, kind: str, file_id: str, caption: str | None = None, full_html: str | None = None):
     DB.execute(
-        "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, created_at) VALUES (?, ?, ?, ?, ?)",
-        (cache_key(url), kind, file_id, caption, time.time()),
+        "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, full_html, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (cache_key(url), kind, file_id, caption, full_html, time.time()),
     )
     DB.commit()
 
@@ -717,11 +723,11 @@ def cache_delete(url: str):
     DB.commit()
 
 
-def cache_set_album(url: str, items: list, caption: str | None = None):
+def cache_set_album(url: str, items: list, caption: str | None = None, full_html: str | None = None):
     file_id_json = json.dumps(items)
     DB.execute(
-        "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, created_at) VALUES (?, ?, ?, ?, ?)",
-        (cache_key(url), "album", file_id_json, caption, time.time()),
+        "INSERT OR REPLACE INTO cache (url, kind, file_id, caption, full_html, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (cache_key(url), "album", file_id_json, caption, full_html, time.time()),
     )
     DB.commit()
 
@@ -782,6 +788,9 @@ def clean_orphan_temp_files() -> int:
 # ---------------------------------------------------------------------------
 # Helpers: Caption formatting & Platform Detection
 # ---------------------------------------------------------------------------
+
+RICH_TEXT_LIMIT = 30000  # Telegram allows 32768 characters in a rich message
+
 
 def looks_supported(url: str) -> bool:
     return site_of(url) is not None
@@ -885,6 +894,37 @@ def clean_metadata_fields(info: dict, url: str) -> tuple[str, str]:
     return main_text, uploader
 
 
+def utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def media_caption_budget(clean_uploader: str, platform: str) -> int:
+    """How much post text fits in a media caption (1024 UTF-16 units) next to the 'by X via Y' footer."""
+    footer_plain = f"by {clean_uploader} via {platform}" if clean_uploader else f"via {platform}"
+    return max(100, 1020 - utf16_len(footer_plain) - 2)  # -2 for \n\n
+
+
+def format_full_caption(info: dict, url: str) -> str | None:
+    """Rich-message body for media posts whose text is too long for a caption:
+    first paragraph open, the rest in a dropdown. None when the normal caption already shows everything."""
+    text, clean_uploader = clean_metadata_fields(info, url)
+    platform = detect_platform_name(url)
+    if utf16_len(text) <= media_caption_budget(clean_uploader, platform):
+        return None
+    if len(text) > RICH_TEXT_LIMIT:
+        text = text[:RICH_TEXT_LIMIT].rstrip() + "..."
+
+    def to_html(part: str) -> str:
+        return html.escape(part.strip()).replace("\n", "<br>")
+
+    first, _, rest = re.sub(r"\n[^\S\n]*\n\s*", "\n\n", text).partition("\n\n")
+    out = f"<blockquote>{to_html(first)}</blockquote>"
+    if rest.strip():
+        out += f"<details><summary>Baca selengkapnya</summary><p>{to_html(rest)}</p></details>"
+    by = f"by {html.escape(clean_uploader)} " if clean_uploader else ""
+    return f'{out}<footer>{by}via <a href="{html.escape(url)}">{platform}</a></footer>'
+
+
 def format_caption(info: dict, url: str) -> str:
     main_text, clean_uploader = clean_metadata_fields(info, url)
 
@@ -917,13 +957,7 @@ def format_caption(info: dict, url: str) -> str:
         footer_len = len(footer_plain.encode("utf-16-le")) // 2 + (2 if footer_plain else 0)
         max_budget = max(100, 4000 - footer_len)
     else:
-        footer_parts = []
-        if clean_uploader:
-            footer_parts.append(f"by {clean_uploader}")
-        footer_parts.append(f"via {platform}")
-        footer_plain = " ".join(footer_parts)
-        footer_len = len(footer_plain.encode("utf-16-le")) // 2 + 2  # +2 for \n\n
-        max_budget = max(100, 1020 - footer_len)
+        max_budget = media_caption_budget(clean_uploader, platform)
 
     # Safely truncate raw text at word boundary BEFORE HTML escaping ONLY if it truly exceeds Telegram's limit
     text_utf16_len = len(raw_text.encode("utf-16-le")) // 2
@@ -5543,7 +5577,8 @@ async def download_and_send_via_ytdlp(
     caption: str,
     status_msg=None,
     max_mb: int = 49,
-    info: dict | None = None
+    info: dict | None = None,
+    full_html: str | None = None,
 ) -> bool:
     """Download video/audio directly using yt-dlp with best quality under 50MB and upload to Telegram."""
     if status_msg:
@@ -5836,8 +5871,12 @@ async def download_and_send_via_ytdlp(
                 )
             file_id = sent.video.file_id if sent.video else ""
             if file_id:
-                cache_set(url, "video", file_id, caption)
+                cache_set(url, "video", file_id, caption, full_html)
                 log.info("Successfully uploaded and cached video for %s (file_id=%s)", url, file_id)
+                if full_html:
+                    await send_rich_post(
+                        message, [{"kind": "video", "file_id": file_id}], full_html, url, replace_ids=[sent.message_id]
+                    )
 
         if status_msg:
             try:
@@ -6032,6 +6071,7 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                 return
 
         caption = format_caption(info, url)
+        full_html = format_full_caption(info, url)
 
         # 2. Handle Multi-Image Album / Carousel
         if info.get("_kind") == "album":
@@ -6077,7 +6117,9 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                             cache_items.append({"kind": "photo", "file_id": sm.photo[-1].file_id})
                         elif sm.video:
                             cache_items.append({"kind": "video", "file_id": sm.video.file_id})
-                    cache_set_album(url, cache_items, caption)
+                    cache_set_album(url, cache_items, caption, full_html)
+                    if full_html and cache_items:
+                        await send_rich_post(message, cache_items, full_html, url, replace_ids=[sm.message_id for sm in sent_msgs])
                     log.info("Successfully sent and cached album for %s", url)
                     if status_msg:
                         try:
@@ -6136,7 +6178,9 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                                     cache_items.append({"kind": "photo", "file_id": sm.photo[-1].file_id})
                                 elif sm.video:
                                     cache_items.append({"kind": "video", "file_id": sm.video.file_id})
-                            cache_set_album(url, cache_items, caption)
+                            cache_set_album(url, cache_items, caption, full_html)
+                            if full_html and cache_items:
+                                await send_rich_post(message, cache_items, full_html, url, replace_ids=[sm.message_id for sm in sent_msgs])
                             log.info("Successfully sent and cached album via buffer upload for %s", url)
                             if status_msg:
                                 try:
@@ -6177,7 +6221,7 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
         if direct is None:
             log.info("Direct progressive stream not available. Trying yt-dlp downloader for %s", url)
             target_dl = (info.get("canonical_url") or url) if info else url
-            success = await download_and_send_via_ytdlp(target_dl, message, caption, status_msg, info=info)
+            success = await download_and_send_via_ytdlp(target_dl, message, caption, status_msg, info=info, full_html=full_html)
             if not success:
                 err_msg = f"⚠️ Maaf, gagal mengunduh media dari link ini. Link asli: {url}"
                 if status_msg:
@@ -6430,7 +6474,7 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
             if not uploaded:
                 target_dl_url = (info.get("canonical_url") or url) if info else url
                 log.info("Trying yt-dlp direct download fallback for %s", target_dl_url)
-                success = await download_and_send_via_ytdlp(target_dl_url, message, caption, status_msg, info=info)
+                success = await download_and_send_via_ytdlp(target_dl_url, message, caption, status_msg, info=info, full_html=full_html)
                 if not success:
                     err_msg = f"⚠️ Maaf, gagal memuat media. Link asli: {url}"
                     if status_msg:
@@ -6447,9 +6491,13 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
 
 
         if file_id:
-            cache_set(url, kind, file_id, caption)
+            cache_set(url, kind, file_id, caption, full_html)
             log.info("Successfully sent and cached media for %s (file_id=%s)", url, file_id)
             sent_id = (cloud_res or {}).get("message_id") or getattr(sent, "message_id", None)
+            if full_html and sent_id:
+                sent_id = await send_rich_post(
+                    message, [{"kind": kind, "file_id": file_id}], full_html, url, replace_ids=[sent_id]
+                ) or sent_id
             if kind == "photo" and ORIGINAL_BUTTON and sent_id:
                 spawn(attach_original_button(context.bot, message.chat_id, sent_id, direct["url"], url))
             if kind == "photo" and info.get("audio_url"):
@@ -6466,6 +6514,40 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
                 await status_msg.delete()
             except Exception:
                 pass
+
+
+async def send_rich_post(message, items: list[dict], full_html: str, url: str, status_msg=None, replace_ids=()) -> int | None:
+    """Show media with its full text as a Telegram rich message, reusing uploaded file_ids.
+    Edits status_msg when given, otherwise replies and then deletes replace_ids (the cut-off version).
+    Returns the message id, or None when Telegram refuses, so the normal version stays."""
+    tags, media = [], []
+    for i, it in enumerate(items[:10]):
+        tags.append(f'<img src="tg://photo?id=m{i}"/>' if it["kind"] == "photo" else f'<video src="tg://video?id=m{i}"></video>')
+        media.append({"id": f"m{i}", "media": {"type": it["kind"], "media": it["file_id"]}})
+    block = tags[0] if len(tags) == 1 else f"<tg-collage>{''.join(tags)}</tg-collage>"
+    api_kwargs = {"chat_id": message.chat_id, "rich_message": {"html": block + full_html, "media": media}}
+    if status_msg:
+        method = "editMessageText"
+        api_kwargs["message_id"] = status_msg.message_id
+    else:
+        method = "sendRichMessage"
+        api_kwargs["reply_parameters"] = {"message_id": message.message_id, "allow_sending_without_reply": True}
+        if message.is_topic_message and message.message_thread_id:
+            api_kwargs["message_thread_id"] = message.message_thread_id
+    bot = message.get_bot()
+    try:
+        # python-telegram-bot has no wrapper for rich messages yet
+        result = await bot.do_api_request(method, api_kwargs=api_kwargs, read_timeout=60.0)
+    except Exception as e:
+        log.warning("Full-text rich message failed for %s, keeping the short caption: %s", url, e)
+        return None
+    if replace_ids:
+        try:
+            await bot.delete_messages(chat_id=message.chat_id, message_ids=list(replace_ids))
+        except Exception as e:
+            log.warning("Could not delete the short-caption version of %s: %s", url, e)
+    log.info("Sent full text as rich message for %s", url)
+    return result["message_id"]
 
 
 async def resend_cached(cached: dict, message, url: str, status_msg=None) -> bool:
@@ -6489,6 +6571,11 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None) -> boo
                 )
             log.info("Successfully resent cached text for %s", url)
             return True
+
+        if cached.get("full_html"):
+            items = cached["items"] if cached["kind"] == "album" else [cached]
+            if await send_rich_post(message, items, cached["full_html"], url, status_msg=status_msg):
+                return True
 
         if cached["kind"] == "album":
             media_list = []
