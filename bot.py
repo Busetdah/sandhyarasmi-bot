@@ -73,6 +73,7 @@ from telegram.ext import (
     Application,
     ApplicationHandlerStop,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -448,13 +449,19 @@ def init_db():
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_known_ai_models_provider ON known_ai_models(provider, created_timestamp)")
     conn.execute(
-        """CREATE TABLE IF NOT EXISTS quake_places (
-            chat_id INTEGER PRIMARY KEY,
-            place TEXT NOT NULL,
-            lat REAL NOT NULL,
-            lon REAL NOT NULL
+        """CREATE TABLE IF NOT EXISTS quake_areas (
+            chat_id INTEGER NOT NULL,
+            place TEXT NOT NULL COLLATE NOCASE,
+            lat REAL,
+            lon REAL,
+            PRIMARY KEY (chat_id, place)
         )"""
     )
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quake_places'").fetchone():
+        # The first version kept a single town per chat
+        conn.execute("INSERT OR IGNORE INTO quake_areas SELECT chat_id, place, lat, lon FROM quake_places")
+        conn.execute("DROP TABLE quake_places")
+    conn.execute("CREATE TABLE IF NOT EXISTS chat_adders (chat_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL)")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS quake_alerts (
             chat_id INTEGER NOT NULL,
@@ -7563,6 +7570,19 @@ QUAKE_CHECK_SECONDS = 60
 QUAKE_MAX_AGE = 3600  # older quakes are never announced, e.g. after the bot was off
 # (below this magnitude, distance in km that still counts as near)
 QUAKE_RADIUS = ((4, 50), (5, 100), (6, 250), (7, 500), (99, 1000))
+QUAKE_MAX_AREAS = 20  # per chat
+# The whole island as one area, stored without coordinates: Java, Madura and the sea south of it.
+JAVA = "Jawa"
+JAVA_BOX = (-11.0, -5.8, 105.0, 114.5)  # lat from, lat to, lon from, lon to
+# Towns whose name also exists elsewhere (Banjar, Batang, Batu) are left out
+JAVA_TOWNS = re.compile(
+    r"\b(?:Pandeglang|Lebak|Serang|Cilegon|Tangerang|Jakarta|Kepulauan Seribu|Bogor|Depok|Bekasi|Karawang|Purwakarta|Subang|Sukabumi|"
+    r"Pelabuhan ?Ratu|Cianjur|Bandung|Lembang|Cimahi|Sumedang|Garut|Tasikmalaya|Ciamis|Pangandaran|Kuningan|Cirebon|Majalengka|Indramayu|"
+    r"Cilacap|Banyumas|Purwokerto|Purbalingga|Banjarnegara|Kebumen|Purworejo|Wonosobo|Magelang|Boyolali|Klaten|Sukoharjo|Wonogiri|"
+    r"Karanganyar|Sragen|Grobogan|Blora|Rembang|Pati|Kudus|Jepara|Demak|Semarang|Salatiga|Temanggung|Kendal|Pekalongan|Pemalang|Tegal|"
+    r"Brebes|Surakarta|Solo|Yogyakarta|Jogja|Sleman|Bantul|Kulon ?Progo|Gunung ?Kidul|Pacitan|Ponorogo|Trenggalek|Tulungagung|Blitar|"
+    r"Kediri|Malang|Lumajang|Jember|Banyuwangi|Bondowoso|Situbondo|Probolinggo|Pasuruan|Sidoarjo|Surabaya|Mojokerto|Jombang|Nganjuk|"
+    r"Madiun|Magetan|Ngawi|Bojonegoro|Tuban|Lamongan|Gresik|Bangkalan|Sampang|Pamekasan|Sumenep)\b", re.I)
 
 
 class Quake(NamedTuple):
@@ -7634,13 +7654,22 @@ def felt_in(q: Quake, place: str) -> bool:
     return bool(re.search(rf"\b{re.escape(place)}\b", q.felt, re.I))
 
 
-def quake_is_near(q: Quake, place: str, lat: float, lon: float) -> bool:
+def quake_is_near(q: Quake, place: str, lat: float | None, lon: float | None) -> bool:
+    if lat is None or lon is None:
+        south, north, west, east = JAVA_BOX
+        away = distance_km(q.lat, q.lon, min(max(q.lat, south), north), min(max(q.lon, west), east))
+        return away < 1 or bool(JAVA_TOWNS.search(q.felt)) or (tsunami_warning(q) and away <= 1000)
     radius = next(km for below, km in QUAKE_RADIUS if q.magnitude < below)
     return tsunami_warning(q) or felt_in(q, place) or distance_km(q.lat, q.lon, lat, lon) <= radius
 
 
-def format_quake(q: Quake, place: tuple[str, float, float] | None = None) -> str:
+def quake_areas(chat_id: int) -> list[tuple[str, float | None, float | None]]:
+    return DB.execute("SELECT place, lat, lon FROM quake_areas WHERE chat_id = ? ORDER BY place", (chat_id,)).fetchall()
+
+
+def format_quake(q: Quake, areas=()) -> str:
     e = html.escape
+    place = min((a for a in areas if a[1] is not None), key=lambda a: distance_km(q.lat, q.lon, a[1], a[2]), default=None)
     lines = [f"🌏 <b>Gempa M{q.magnitude:.1f}</b>", e(q.region), "", f"🕒 {e(q.clock)}", f"📏 Kedalaman {e(q.depth)}"]
     if tsunami_warning(q):
         lines.insert(0, f"🚨 <b>{e(q.tsunami.upper())}</b>\nIkuti arahan BMKG dan petugas setempat.\n")
@@ -7679,17 +7708,18 @@ def find_place(name: str) -> tuple[str, str, float, float] | None:
 
 
 async def announce_quakes(bot, quakes: list[Quake]):
-    """Tell every chat about new quakes near its town; add the felt reports to that message when they come in."""
+    """Tell every chat once about new quakes near any of its areas; add the felt reports to that message when they come in."""
     now = time.time()
     fresh = [q for q in quakes if now - q.time <= QUAKE_MAX_AGE]
-    for chat_id, place, lat, lon in DB.execute("SELECT chat_id, place, lat, lon FROM quake_places").fetchall() if fresh else ():
+    for (chat_id,) in DB.execute("SELECT DISTINCT chat_id FROM quake_areas").fetchall() if fresh else ():
         if chat_id < 0 and not is_chat_allowed(chat_id, ChatType.SUPERGROUP):
             continue
+        areas = quake_areas(chat_id)
         told = DB.execute(
             "SELECT quake_time, lat, lon, message_id, text FROM quake_alerts WHERE chat_id = ? AND quake_time > ?",
             (chat_id, now - 2 * QUAKE_MAX_AGE)).fetchall()
         for q in reversed(fresh):
-            text = format_quake(q, (place, lat, lon))
+            text = format_quake(q, areas)
             known = next((t for t in told if same_quake(*t[:3], *q[:3])), None)
             try:
                 if known:
@@ -7706,14 +7736,14 @@ async def announce_quakes(bot, quakes: list[Quake]):
                     DB.execute(
                         "UPDATE quake_alerts SET message_id = ?, text = ? WHERE chat_id = ? AND quake_time = ? AND lat = ? AND lon = ?",
                         (message_id, text, chat_id, *known[:3]))
-                elif quake_is_near(q, place, lat, lon):
+                elif any(quake_is_near(q, *a) for a in areas):
                     sent = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, **quake_preview(q))
                     DB.execute("INSERT OR REPLACE INTO quake_alerts VALUES (?, ?, ?, ?, ?, ?)", (chat_id, *q[:3], sent.message_id, text))
                     log.info("Quake M%.1f announced in %s", q.magnitude, chat_id)
                 DB.commit()
             except Forbidden:
                 log.info("Quake alerts off for %s: the bot can no longer write there", chat_id)
-                DB.execute("DELETE FROM quake_places WHERE chat_id = ?", (chat_id,))
+                DB.execute("DELETE FROM quake_areas WHERE chat_id = ?", (chat_id,))
                 DB.commit()
                 break
             except Exception as e:
@@ -7724,7 +7754,7 @@ async def quake_watcher_task(bot):
     failing = False
     while True:
         try:
-            if DB.execute("SELECT 1 FROM quake_places LIMIT 1").fetchone():
+            if DB.execute("SELECT 1 FROM quake_areas LIMIT 1").fetchone():
                 await announce_quakes(bot, await asyncio.to_thread(fetch_quakes))
                 if failing:
                     log.info("BMKG is reachable again")
@@ -7736,65 +7766,124 @@ async def quake_watcher_task(bot):
         await asyncio.sleep(QUAKE_CHECK_SECONDS)
 
 
+async def remember_adder(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Note who put the bot in a group: that person may change its settings there."""
+    change = update.my_chat_member
+    if change.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    was_in, is_in = (m.status not in ("left", "kicked") for m in (change.old_chat_member, change.new_chat_member))
+    if is_in and not was_in:
+        DB.execute("INSERT OR REPLACE INTO chat_adders VALUES (?, ?)", (change.chat.id, change.from_user.id))
+    elif was_in and not is_in:
+        DB.execute("DELETE FROM chat_adders WHERE chat_id = ?", (change.chat.id,))
+    DB.commit()
+
+
 async def can_change_chat_settings(message, user) -> bool:
-    """The owner, or an admin of this group (also when posting anonymously as the group)."""
+    """The owner, an admin of this group (also when posting anonymously as the group), or whoever added the bot to it."""
+    if message.chat.type == ChatType.PRIVATE:
+        return True
     if is_owner(user) or (message.sender_chat and message.sender_chat.id == message.chat_id):
         return True
     try:
-        return (await message.chat.get_member(user.id)).status in ("administrator", "creator")
+        if (await message.chat.get_member(user.id)).status in ("administrator", "creator"):
+            return True
+        return bool(DB.execute("SELECT 1 FROM chat_adders WHERE chat_id = ? AND user_id = ?", (message.chat_id, user.id)).fetchone())
     except Exception as e:
         log.info("Could not check admin rights: %s", e)
         return False
 
 
 async def quake_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/gempa: the latest quakes. /gempa <kota>: alerts for this chat. /gempa mati: stop them."""
+    """/gempa: the latest quakes, only those near this chat's areas if it has any.
+    /gempa Jawa, or /gempa Malang, Bali: add areas. /gempa hapus Malang: remove one. /gempa mati: remove all."""
     message, user = update.effective_message, update.effective_user
     if not message or not user or not is_chat_allowed(message.chat_id, message.chat.type):
         return
-    arg = " ".join(context.args or []).strip()[:60]
-    row = DB.execute("SELECT place, lat, lon FROM quake_places WHERE chat_id = ?", (message.chat_id,)).fetchone()
+    chat_id, e = message.chat_id, html.escape
+    arg = " ".join(context.args or []).strip()[:300]
+    areas = quake_areas(chat_id)
 
     if arg:
         if not await can_change_chat_settings(message, user):
-            await message.reply_text("Yang bisa atur info gempa cuma admin grup. Kalau mau lihat gempa terbaru, ketik /gempa aja.")
+            await message.reply_text(
+                "Yang bisa atur daerahnya cuma admin grup atau yang nambahin bot. Kalau mau lihat gempa terbaru, ketik /gempa aja.")
             return
         if arg.lower() in ("mati", "off", "stop"):
-            DB.execute("DELETE FROM quake_places WHERE chat_id = ?", (message.chat_id,))
+            DB.execute("DELETE FROM quake_areas WHERE chat_id = ?", (chat_id,))
             DB.commit()
-            await message.reply_text("🔕 Info gempa otomatis dimatikan." if row else "Info gempa otomatis memang belum nyala.")
+            await message.reply_text("🔕 Info gempa otomatis dimatikan." if areas else "Info gempa otomatis memang belum nyala.")
             return
-        try:
-            found = await asyncio.to_thread(find_place, arg)
-        except Exception as e:
-            log.warning("Town lookup failed: %s", e)
-            await message.reply_text("⚠️ Pencarian kotanya lagi bermasalah, coba lagi sebentar ya.")
+
+        notes = []
+        verb, _, rest = arg.partition(" ")
+        removing = verb.lower() == "hapus"
+        names = list(dict.fromkeys(n.strip() for n in (rest if removing else arg).split(",") if n.strip()))[:QUAKE_MAX_AREAS]
+        if not names:
+            await message.reply_text("Tulis nama daerahnya ya, contoh: /gempa hapus Malang")
             return
-        if not found:
-            await message.reply_text("Kotanya nggak ketemu. Coba nama kota atau kabupaten, contoh: /gempa Malang")
-            return
-        short, full, lat, lon = found
-        DB.execute("INSERT OR REPLACE INTO quake_places VALUES (?, ?, ?, ?)", (message.chat_id, short, lat, lon))
+        for name in names:
+            whole_java = re.fullmatch(r"(?:se-?|pulau )?jawa", name, re.I)
+            if removing:
+                gone = DB.execute("DELETE FROM quake_areas WHERE chat_id = ? AND place = ?", (chat_id, JAVA if whole_java else name)).rowcount
+                if not gone:
+                    notes.append(f"{e(name)} memang nggak ada di daftar.")
+                continue
+            if whole_java:
+                full, area = JAVA, (JAVA, None, None)
+            elif re.match(r"jawa\b", name, re.I):
+                notes.append(f"{e(name)}: per provinsi belum bisa, pakai <code>Jawa</code> atau nama kotanya.")
+                continue
+            else:
+                try:
+                    found = await asyncio.to_thread(find_place, name)
+                except Exception as err:
+                    log.warning("Town lookup failed: %s", err)
+                    notes.append(f"{e(name)}: pencariannya lagi bermasalah, coba lagi sebentar ya.")
+                    continue
+                if not found:
+                    notes.append(f"{e(name)} nggak ketemu, coba nama kota atau kabupaten.")
+                    continue
+                full, area = found[1], (found[0], found[2], found[3])
+            have = {a[0].lower() for a in quake_areas(chat_id)}
+            if area[0].lower() not in have and len(have) >= QUAKE_MAX_AREAS:
+                notes.append(f"Mentok {QUAKE_MAX_AREAS} daerah, hapus dulu salah satu.")
+                break
+            DB.execute("INSERT OR REPLACE INTO quake_areas VALUES (?, ?, ?, ?)", (chat_id, *area))
+            if full != area[0]:
+                notes.append(f"{e(area[0])} = {e(full)}")  # shows which town was meant
         DB.commit()
-        await message.reply_text(
-            f"✅ Info gempa nyala untuk <b>{html.escape(full)}</b>.\n\n"
-            "Bot kasih tahu kalau ada gempa di dekat situ, dirasakan di situ, atau berpotensi tsunami. "
-            "Infonya muncul setelah BMKG merilis datanya, jadi ini <b>bukan peringatan dini</b>.\n\nMatikan: /gempa mati",
-            parse_mode=ParseMode.HTML)
+
+        areas = quake_areas(chat_id)
+        if areas:
+            text = ("✅ Info gempa nyala untuk: <b>" + e(", ".join(a[0] for a in areas)) + "</b>"
+                    + ("\n\n" + "\n".join(notes) if notes else "")
+                    + "\n\nInfonya muncul setelah BMKG merilis datanya, jadi ini <b>bukan peringatan dini</b>."
+                    + "\n\nTambah: <code>/gempa Malang, Surabaya</code>\nHapus: <code>/gempa hapus Malang</code>\nMatikan semua: /gempa mati")
+        else:
+            text = "\n".join([*notes, "🔕 Belum ada daerah yang dipantau."])
+        await message.reply_text(text, parse_mode=ParseMode.HTML)
         return
 
     try:
         quakes = await asyncio.to_thread(fetch_quakes)
-    except Exception as e:
-        log.warning("BMKG lookup failed: %s", e)
+    except Exception as err:
+        log.warning("BMKG lookup failed: %s", err)
         quakes = []
     if not quakes:
         await message.reply_text("⚠️ Data BMKG lagi nggak bisa dibuka, coba lagi sebentar ya.")
         return
-    others = "\n".join(f"• M{q.magnitude:.1f} {html.escape(q.region)} ({html.escape(q.clock)})" for q in quakes[1:4])
-    hint = f"🔔 Info otomatis nyala untuk {html.escape(row[0])}" if row else "🔔 Mau dikabari otomatis? Ketik /gempa nama kota"
-    await message.reply_text(
-        f"{format_quake(quakes[0], row)}\n\n<b>Sebelumnya</b>\n{others}\n\n{hint}", parse_mode=ParseMode.HTML, **quake_preview(quakes[0]))
+    if areas:
+        quakes = [q for q in quakes if any(quake_is_near(q, *a) for a in areas)]
+        hint = f"🔔 Dipantau: {e(', '.join(a[0] for a in areas))}"
+    else:
+        hint = "🔔 Mau dikabari otomatis? Ketik /gempa nama kota, atau /gempa Jawa"
+    if not quakes:
+        await message.reply_text(f"Belum ada gempa di daerah ini di daftar terbaru BMKG.\n\n{hint}", parse_mode=ParseMode.HTML)
+        return
+    others = "\n".join(f"• M{q.magnitude:.1f} {e(q.region)} ({e(q.clock)})" for q in quakes[1:4])
+    parts = [format_quake(quakes[0], areas), f"<b>Sebelumnya</b>\n{others}" if others else "", hint]
+    await message.reply_text("\n\n".join(filter(None, parts)), parse_mode=ParseMode.HTML, **quake_preview(quakes[0]))
 
 
 async def periodic_maintenance_task():
@@ -7947,6 +8036,7 @@ def main():
     app.add_handler(CommandHandler(["stiker", "sticker"], sticker_command, block=False))
     app.add_handler(MessageHandler(filters.CaptionRegex(r"(?i)^/stic?ker(?:@\w+)?(?:\s|$)"), sticker_command, block=False))
     app.add_handler(CommandHandler("gempa", quake_command, block=False))
+    app.add_handler(ChatMemberHandler(remember_adder, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("purgecache", purge_cache_command))
     app.add_handler(CommandHandler("allow", allow_command))
     app.add_handler(CommandHandler("allowgroup", allow_command))
