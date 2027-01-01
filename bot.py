@@ -96,6 +96,8 @@ WORKER_BASE_URL = os.environ.get("WORKER_BASE_URL", "https://tg-relay.sandhyaras
 WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")
 CACHE_DB_PATH = os.environ.get("CACHE_DB_PATH", "/data/cache.db")
 COOKIES_FILE_PATH = os.environ.get("COOKIES_FILE_PATH", "/data/cookies.txt")
+# A private channel where the worker drops big videos for a moment, so their file can be reused in a folded post.
+STORAGE_CHAT_ID = int(os.environ.get("STORAGE_CHAT_ID") or 0)
 MAX_RELAY_BYTES = int(os.environ.get("MAX_RELAY_BYTES", 20 * 1024 * 1024))
 CACHE_RETENTION_DAYS = int(os.environ.get("CACHE_RETENTION_DAYS", "60"))
 LINK_TIMEOUT = float(os.environ.get("LINK_TIMEOUT", 180))
@@ -7327,17 +7329,64 @@ def _remote_size(url: str) -> int:
         return 0
 
 
+def _remote_video_meta(url: str) -> dict:
+    """Real width, height and duration, read from the start of the file without downloading it."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,duration", "-of", "json", url],
+            capture_output=True, text=True, timeout=6)
+        stream = json.loads(res.stdout)["streams"][0]
+        meta = {"width": stream.get("width"), "height": stream.get("height"), "duration": int(float(stream.get("duration") or 0))}
+        return {k: v for k, v in meta.items() if v}
+    except Exception as e:
+        log.info("Could not read the video details from its link: %s", e)
+        return {}
+
+
+async def upload_to_storage(bot, kind: str, media_url: str, extra: dict, size: int) -> tuple[str | None, list[int]]:
+    """Let the worker upload the file to the storage channel, which is faster than uploading from here.
+    Returns (file_id, storage messages to delete once the file has been used)."""
+    probe = asyncio.create_task(asyncio.to_thread(_remote_video_meta, media_url)) if kind == "video" else None
+    try:
+        slot = await bot.send_message(STORAGE_CHAT_ID, "⏳", disable_notification=True)
+    except Exception as e:
+        log.warning("Storage channel cannot be used: %s", e)
+        return None, []
+    if probe:
+        extra = {**extra, **await probe}
+    res = await cloud_upload_via_worker(
+        media_url, STORAGE_CHAT_ID, "", kind, extra.get("duration"), extra.get("width"), extra.get("height"),
+        status_msg_id=slot.message_id, filesize=size or None,
+    ) or {}
+    return res.get("file_id") or None, list({slot.message_id, res.get("message_id") or slot.message_id})
+
+
+async def clear_storage(bot, message_ids: list[int]):
+    try:
+        await bot.delete_messages(chat_id=STORAGE_CHAT_ID, message_ids=message_ids)
+    except Exception as e:
+        log.warning("Could not clear the storage channel: %s", e)
+
+
 async def send_folded(message, kind: str, media_url: str, relay_url: str | None, extra: dict, full_html: str, url: str,
                       status_msg) -> tuple[int, str, str] | None:
-    """Turn status_msg into the folded post. Telegram fetches the file itself; when it cannot, it is uploaded from here.
+    """Turn status_msg into the folded post. Telegram fetches the file itself; when it cannot, the worker uploads it
+    through the storage channel, and without one it is uploaded from here.
     Returns (message id, kind, file_id), or None when both fail and the normal version has to do."""
-    result = None
+    result, size = None, 0
     if kind == "video":
         extra = {**extra, "supports_streaming": True}
-        if relay_url and await asyncio.to_thread(_remote_size, media_url) > MAX_RELAY_BYTES:
+        size = await asyncio.to_thread(_remote_size, media_url)
+        if size > MAX_RELAY_BYTES:
             relay_url = None  # Telegram would refuse it after several seconds
     if relay_url:
         result = await _send_rich(message, [{"kind": kind, "file_id": relay_url, "extra": extra}], full_html, url, status_msg)
+    if not result and STORAGE_CHAT_ID and WORKER_BASE_URL and size <= 50 * 1024 * 1024:
+        file_id, used = await upload_to_storage(message.get_bot(), kind, media_url, extra, size)
+        if file_id:
+            result = await _send_rich(message, [{"kind": kind, "file_id": file_id}], full_html, url, status_msg)
+        if used:
+            spawn(clear_storage(message.get_bot(), used))
     if not result:
         loaded = await asyncio.to_thread(_load_album_item, {"url": media_url, "kind": kind})
         if not loaded or not loaded["content"]:
