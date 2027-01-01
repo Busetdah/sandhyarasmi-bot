@@ -6511,13 +6511,14 @@ async def download_and_send_via_ytdlp(
                 detected_size_mb=filesize / (1024 * 1024),
             )
 
+        up_status = None
         if status_msg:
             async def _edit_up_status():
                 try:
                     await status_msg.edit_text("⏳ Sedang mengunggah media ke Telegram...")
                 except Exception:
                     pass
-            spawn(_edit_up_status())  # the upload does not wait for this
+            up_status = spawn(_edit_up_status())  # the upload does not wait for this
 
         # Probe media: inspect width, height, duration, thumbnail
         w, h, dur, thumb_bytes = None, None, None, None
@@ -6576,6 +6577,24 @@ async def download_and_send_via_ytdlp(
                 cache_set(url, "audio", file_id, caption)
                 log.info("Successfully uploaded and cached audio for %s (file_id=%s)", url, file_id)
         else:
+            if full_html and status_msg:
+                if up_status:
+                    await up_status  # a late "uploading" text must not overwrite the finished post
+                extra = {k: v for k, v in (("width", w), ("height", h), ("duration", dur)) if v}
+                extra["supports_streaming"] = True
+                with open(actual_file, "rb") as vf:
+                    uploads = {"file0": InputFile(vf, filename=os.path.basename(actual_file))}
+                    if thumb_bytes:
+                        uploads["thumb0"] = InputFile(thumb_bytes, filename="thumb0.jpg")
+                        extra["thumbnail"] = "attach://thumb0"
+                    result = await _send_rich(
+                        message, [{"kind": "video", "file_id": "attach://file0", "extra": extra}], full_html, url, status_msg, uploads=uploads)
+                if result:
+                    kind, file_id = rich_file(result)
+                    if file_id:
+                        cache_set(url, kind, file_id, caption, full_html)
+                    return True
+
             with open(actual_file, "rb") as vf:
                 sent = await message.reply_video(
                     video=vf,
@@ -6921,6 +6940,16 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
 
         can_try_relay = not filesize or filesize <= MAX_RELAY_BYTES
 
+        # Long text: turn the status message straight into the folded version, so the normal one never shows up first.
+        rich_id = None
+        if full_html and status_msg:
+            extra = {k: v for k, v in (("width", width), ("height", height), ("duration", duration)) if v}
+            folded = await send_folded(
+                message, kind, direct["url"], relay_url if can_try_relay else None, extra, full_html, url, status_msg)
+            if folded:
+                rich_id, kind, file_id = folded
+                was_edited = True
+
         # Tier 1: Cloudflare Worker Cloud-Upload (True Zero-Download up to 50MB in ~1.5s)
         # Directly downloads from CDN via Cloudflare 10 Gbps and multipart-uploads to Telegram editMessageMedia.
         if not file_id and not was_edited and WORKER_BASE_URL and direct and direct.get("url") and (not filesize or filesize <= 50 * 1024 * 1024):
@@ -7162,8 +7191,8 @@ async def _process_link_internal(url: str, message, context: ContextTypes.DEFAUL
             hd = instagram_hd(info, url) if kind == "video" else None
             cache_set(url, kind, file_id, caption, full_html, hd_side=hd[1] if hd else None)
             log.info("Successfully sent and cached media for %s (file_id=%s)", url, file_id)
-            sent_id = (cloud_res or {}).get("message_id") or getattr(sent, "message_id", None)
-            if full_html and sent_id:
+            sent_id = rich_id or (cloud_res or {}).get("message_id") or getattr(sent, "message_id", None)
+            if full_html and sent_id and not rich_id:
                 sent_id = await send_rich_post(
                     message, [{"kind": kind, "file_id": file_id}], full_html, url, replace_ids=[sent_id]
                 ) or sent_id
@@ -7278,6 +7307,52 @@ async def send_rich_post(message, items: list[dict], full_html: str, url: str, s
         except Exception as e:
             log.warning("Could not delete the short-caption version of %s: %s", url, e)
     return result["message_id"]
+
+
+def rich_file(result: dict) -> tuple[str, str]:
+    """(kind, file_id) of the single photo or video in a sent rich message."""
+    for b in (result.get("rich_message") or {}).get("blocks") or []:
+        if b.get("type") in ("photo", "video", "animation"):
+            file = b["photo"][-1] if b["type"] == "photo" else b.get(b["type"]) or {}
+            return b["type"], file.get("file_id") or ""
+    return "", ""
+
+
+def _remote_size(url: str) -> int:
+    """File size according to the server; 0 when it does not say."""
+    try:
+        r = HTTP_SESSION.head(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=3, allow_redirects=True)
+        return int(r.headers.get("Content-Length") or 0) if r.status_code == 200 else 0
+    except (requests.RequestException, ValueError):
+        return 0
+
+
+async def send_folded(message, kind: str, media_url: str, relay_url: str | None, extra: dict, full_html: str, url: str,
+                      status_msg) -> tuple[int, str, str] | None:
+    """Turn status_msg into the folded post. Telegram fetches the file itself; when it cannot, it is uploaded from here.
+    Returns (message id, kind, file_id), or None when both fail and the normal version has to do."""
+    result = None
+    if kind == "video":
+        extra = {**extra, "supports_streaming": True}
+        if relay_url and await asyncio.to_thread(_remote_size, media_url) > MAX_RELAY_BYTES:
+            relay_url = None  # Telegram would refuse it after several seconds
+    if relay_url:
+        result = await _send_rich(message, [{"kind": kind, "file_id": relay_url, "extra": extra}], full_html, url, status_msg)
+    if not result:
+        loaded = await asyncio.to_thread(_load_album_item, {"url": media_url, "kind": kind})
+        if not loaded or not loaded["content"]:
+            return None
+        uploads = {"file0": InputFile(loaded["content"], filename=_original_name(url, 1, kind, loaded["content"]))}
+        extra = {**extra, **loaded["extra"]}
+        if loaded.get("thumb"):
+            uploads["thumb0"] = InputFile(loaded["thumb"], filename="thumb0.jpg")
+            extra["thumbnail"] = "attach://thumb0"
+        result = await _send_rich(
+            message, [{"kind": kind, "file_id": "attach://file0", "extra": extra}], full_html, url, status_msg, uploads=uploads)
+    if not result:
+        return None
+    sent_kind, file_id = rich_file(result)
+    return result["message_id"], sent_kind or kind, file_id
 
 
 def _load_album_item(item: dict) -> dict | None:
