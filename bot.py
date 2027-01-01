@@ -1077,29 +1077,90 @@ def media_caption_budget(clean_uploader: str, platform: str) -> int:
     return max(100, 1020 - utf16_len(footer_plain) - 2)  # -2 for \n\n
 
 
-def format_full_caption(info: dict, url: str, always: bool = False) -> str | None:
-    """Rich-message body for media posts whose text is too long for a caption:
-    first paragraph open, the rest in a dropdown. None when the normal caption already shows everything,
-    unless always is set (carousels need a rich body too): short text is then shown open, without a dropdown."""
-    text, clean_uploader = clean_metadata_fields(info, url)
-    platform = detect_platform_name(url)
-    fits = utf16_len(text) <= media_caption_budget(clean_uploader, platform)
-    if fits and not always:
-        return None
-    if len(text) > RICH_TEXT_LIMIT:
-        text = text[:RICH_TEXT_LIMIT].rstrip() + "..."
+# What stays open above "Baca selengkapnya": the first paragraph, two sentences, or this much text, whichever ends first.
+OPEN_SENTENCES = 2
+OPEN_WORDS = 30
+OPEN_CHARS = 200  # also covers languages written without spaces
+PARAGRAPH_BREAK_RE = re.compile(r"\n[\s.\-–—_•·\u2800\u200b]*\n\s*")  # an empty line, or one with only dots or dashes
+SENTENCE_END_RE = re.compile(r"[.!?…]+[\"'”’)\]]*(?=\s)|[。！？]+[」』）”]*")
+TRAILING_EMOJI_RE = re.compile(r"(?:[^\S\n]*[^\w\s#@]+(?=\s|$))*")
+ABBREVIATIONS = {"no", "dr", "drs", "ir", "jl", "rp", "st", "mr", "mrs", "ms", "vs", "vol", "ft", "feat", "dll", "dsb", "hlm", "tgl"}
 
+
+def split_caption(text: str) -> tuple[str, str]:
+    """(open part, part behind the dropdown). The second is empty when the text is short enough to show whole."""
+    text = text.strip()
+    end, dots = len(text), ""
+    head = text[:1000]  # the open part ends well before this; searching more would let odd texts stall the bot
+    for m in PARAGRAPH_BREAK_RE.finditer(head):
+        if re.search(r"\w", text[:m.start()]):  # a first line with only emoji is not worth showing alone
+            end = m.start()
+            break
+
+    sentences = last = 0
+    for m in SENTENCE_END_RE.finditer(head, 0, end):
+        if not re.search(r"\w", head[last:m.start()]):  # loose dots used as spacing
+            continue
+        before = re.search(r"(?:^|(?<=\W))\w+$", text[max(0, m.start() - 20):m.start()])
+        word = before.group().lower() if before else ""
+        numbering = word.isdigit() and text[:m.start() - len(word)].rstrip(" ")[-1:] in ("", "\n")
+        if m.group() == "." and (word in ABBREVIATIONS or numbering):
+            continue
+        last = m.end()
+        sentences += 1
+        if sentences == OPEN_SENTENCES:
+            end = TRAILING_EMOJI_RE.match(head, m.end(), end).end()
+            break
+
+    words = [m.end() for m in re.finditer(r"\S+", text[:end])]
+    limit = max((e for e in words[:OPEN_WORDS] if e <= OPEN_CHARS), default=None)
+    if limit is None and words:
+        limit = words[0] if text.startswith("http") else min(words[0], OPEN_CHARS)
+    if limit and end - limit >= 40:  # do not hide just a few words
+        end, dots = limit, "…"
+
+    first, rest = text[:end].rstrip(), re.sub(r"^[\s.\-–—_•·\u2800\u200b]*\n\s*", "", text[end:]).strip()
+    if not re.search(r"\w", rest):
+        return text, ""
+    return re.sub(r"(?:\s+[.•·_\-]+){2,}$", "", first) + dots, rest
+
+
+def caption_body(first: str, rest: str, footer: str) -> str:
     def to_html(part: str) -> str:
         return html.escape(part.strip()).replace("\n", "<br>")
 
-    first, _, rest = re.sub(r"\n[^\S\n]*\n\s*", "\n\n", text).partition("\n\n")
-    if fits:
-        first, rest = text, ""
     out = f"<blockquote>{to_html(first)}</blockquote>" if first.strip() else ""
     if rest.strip():
         out += f"<details><summary>Baca selengkapnya</summary><p>{to_html(rest)}</p></details>"
+    return f"{out}<footer>{footer}</footer>"
+
+
+def format_full_caption(info: dict, url: str, always: bool = False) -> str | None:
+    """Rich-message body for media posts: a short opening, the rest in a dropdown.
+    None when the normal caption already shows everything and there is nothing to fold, unless always is set
+    (carousels need a rich body too): short text is then shown open, without a dropdown."""
+    text, clean_uploader = clean_metadata_fields(info, url)
+    platform = detect_platform_name(url)
+    fits = utf16_len(text) <= media_caption_budget(clean_uploader, platform)
+    if len(text) > RICH_TEXT_LIMIT:
+        text = text[:RICH_TEXT_LIMIT].rstrip() + "..."
+    first, rest = split_caption(text)
+    if fits and not rest and not always:
+        return None
     by = f"by {html.escape(clean_uploader)} " if clean_uploader else ""
-    return f'{out}<footer>{by}via <a href="{html.escape(url)}">{platform}</a></footer>'
+    return caption_body(first, rest, f'{by}via <a href="{html.escape(url)}">{platform}</a>')
+
+
+def fold_saved_caption(cached: dict) -> str | None:
+    """Rich body for a cached post, folding the ones saved before long texts got a dropdown."""
+    full_html = cached.get("full_html")
+    if cached["kind"] in ("text", "audio") or "<details>" in (full_html or ""):
+        return full_html
+    m = re.fullmatch(r"<blockquote>(.*?)</blockquote>\s*(?:<footer>)?(.*?)(?:</footer>)?", full_html or cached.get("caption") or "", re.S)
+    if not m:
+        return full_html
+    first, rest = split_caption(html.unescape(m.group(1).replace("<br>", "\n")))
+    return caption_body(first, rest, m.group(2)) if rest else full_html
 
 
 def format_caption(info: dict, url: str) -> str:
@@ -7208,7 +7269,7 @@ async def send_album(message, items: list[dict], caption: str) -> list:
 async def send_rich_post(message, items: list[dict], full_html: str, url: str, status_msg=None, replace_ids=(), reply_markup=None) -> int | None:
     """Show media with its full text as a Telegram rich message, reusing uploaded file_ids; then delete replace_ids.
     Returns the message id, or None when Telegram refuses, so the normal version stays."""
-    result = await _send_rich(message, items, full_html, url, status_msg, reply_markup)
+    result = await _send_rich(message, items, full_html, url, status_msg, reply_markup, silent=bool(replace_ids))
     if not result:
         return None
     if replace_ids:
@@ -7278,7 +7339,7 @@ async def send_album_carousel(message, items: list[dict], album_html: str, url: 
     return sent
 
 
-async def _send_rich(message, items: list[dict], full_html: str, url: str, status_msg=None, reply_markup=None, uploads=None) -> dict | None:
+async def _send_rich(message, items: list[dict], full_html: str, url: str, status_msg=None, reply_markup=None, uploads=None, silent=False) -> dict | None:
     """Several items become a carousel. Edits status_msg when given, otherwise replies."""
     tags, media = [], []
     for i, it in enumerate(items[:ALBUM_LIMIT]):
@@ -7294,6 +7355,8 @@ async def _send_rich(message, items: list[dict], full_html: str, url: str, statu
     else:
         method = "sendRichMessage"
         api_kwargs["reply_parameters"] = {"message_id": message.message_id, "allow_sending_without_reply": True}
+        if silent:
+            api_kwargs["disable_notification"] = True
         if message.is_topic_message and message.message_thread_id:
             api_kwargs["message_thread_id"] = message.message_thread_id
     bot = message.get_bot()
@@ -7332,12 +7395,13 @@ async def resend_cached(cached: dict, message, url: str, status_msg=None) -> boo
             log.info("Successfully resent cached text for %s", url)
             return True
 
-        if cached.get("full_html"):
+        full_html = fold_saved_caption(cached)
+        if full_html:
             items = cached["items"] if cached["kind"] == "album" else [cached]
             markup = None
             if cached["kind"] == "album" and recall_album(album_token(url)):
                 markup = album_closed_markup(album_token(url))
-            rich_id = await send_rich_post(message, items, cached["full_html"], url, status_msg=status_msg, reply_markup=markup)
+            rich_id = await send_rich_post(message, items, full_html, url, status_msg=status_msg, reply_markup=markup)
             if rich_id:
                 if hd:
                     spawn(attach_hd_button(message.get_bot(), message.chat_id, rich_id, *hd))
